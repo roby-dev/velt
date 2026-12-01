@@ -12,6 +12,7 @@ use my_warp::config::{
 };
 use my_warp::history::HistoryStore;
 use my_warp::input::InputBar;
+use my_warp::notify::send_desktop_notification;
 use my_warp::plugins::{collect_today_usage, AgentUsage};
 use my_warp::ports::{kill_process, list_listening_ports, ListeningPort};
 use my_warp::session::SessionManager;
@@ -96,6 +97,7 @@ struct App {
     last_term_click: Option<((usize, usize), Instant, u8)>,
     wheel_scroll: WheelScrollAccumulator,
     sync_output_since: Option<Instant>,
+    window_focused: bool,
 }
 
 #[derive(Default)]
@@ -225,6 +227,7 @@ impl App {
             last_term_click: None,
             wheel_scroll: WheelScrollAccumulator::default(),
             sync_output_since: None,
+            window_focused: true,
         };
         app.refresh_plugins_async();
         app.check_updates_async(false);
@@ -3048,8 +3051,18 @@ impl App {
         self.request_redraw();
     }
 
+    fn dispatch_pending_notifications(&mut self) {
+        let notifications = self.sessions.take_notifications();
+        if !self.window_focused {
+            for notif in notifications {
+                send_desktop_notification(&notif.title, &notif.body);
+            }
+        }
+    }
+
     fn redraw(&mut self) {
         self.sessions.poll_all();
+        self.dispatch_pending_notifications();
         let (_, acp_more) = self.poll_acp_sessions();
         if acp_more {
             let _ = self.proxy.send_event(());
@@ -3152,6 +3165,7 @@ impl ApplicationHandler<()> for App {
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: ()) {
         let sess_changed = self.sessions.poll_all();
+        self.dispatch_pending_notifications();
         let (acp_changed, acp_more) = self.poll_acp_sessions();
         if acp_more {
             let _ = self.proxy.send_event(());
@@ -3179,6 +3193,9 @@ impl ApplicationHandler<()> for App {
                 self.sessions.poll_all();
                 self.save_workspace_state();
                 event_loop.exit();
+            }
+            WindowEvent::Focused(focused) => {
+                self.window_focused = focused;
             }
             WindowEvent::Resized(size) => self.handle_resize(size.width, size.height),
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {

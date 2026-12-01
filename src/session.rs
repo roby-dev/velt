@@ -58,6 +58,8 @@ pub struct Session {
     pub scroll_offset: usize,
     pub has_unread_output: bool,
     pub alive: bool,
+    pub pending_notifications: Vec<crate::notify::DesktopNotification>,
+    last_notify_at: Option<Instant>,
     last_was_builtin: bool,
     shell_reports_cwd: bool,
     master: Box<dyn MasterPty + Send>,
@@ -188,6 +190,8 @@ impl Session {
             scroll_offset: 0,
             has_unread_output: false,
             alive: true,
+            pending_notifications: Vec::new(),
+            last_notify_at: None,
             last_was_builtin: false,
             shell_reports_cwd: false,
             master: pair.master,
@@ -239,6 +243,29 @@ impl Session {
                 self.grid.is_alt_screen(),
                 screen_cleared,
             );
+            let mut osc_notifs = self.grid.take_notifications();
+            let had_osc = !osc_notifs.is_empty();
+            for notif in &mut osc_notifs {
+                if notif.title == "Velt" {
+                    notif.title = format!("Velt — {}", self.title);
+                }
+            }
+            if had_osc {
+                self.last_notify_at = Some(Instant::now());
+                self.pending_notifications.extend(osc_notifs);
+            }
+            if self.grid.take_bell() && !had_osc {
+                let can_ring = self
+                    .last_notify_at
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(3));
+                if can_ring {
+                    self.last_notify_at = Some(Instant::now());
+                    self.pending_notifications.push(crate::notify::DesktopNotification {
+                        title: format!("Velt — {}", self.title),
+                        body: "Session needs attention".to_string(),
+                    });
+                }
+            }
         }
         // When a TUI/agent exits alternate screen back to the normal shell, restore Velt Input automatically.
         if was_alt && !self.grid.is_alt_screen() {
@@ -253,7 +280,20 @@ impl Session {
                         let line: String = row.iter().map(|c| c.ch).collect();
                         let trimmed = line.trim_end();
                         if trimmed.ends_with('>') || trimmed.ends_with('$') || trimmed.ends_with('#') || trimmed.ends_with('%') {
-                            last.duration = Some(last.started_at.elapsed());
+                            let elapsed = last.started_at.elapsed();
+                            last.duration = Some(elapsed);
+                            if elapsed >= crate::notify::LONG_COMMAND_NOTIFY_THRESHOLD {
+                                self.last_notify_at = Some(Instant::now());
+                                self.pending_notifications.push(
+                                    crate::notify::DesktopNotification {
+                                        title: format!(
+                                            "Velt — Command finished ({})",
+                                            format_duration_compact(elapsed)
+                                        ),
+                                        body: last.command.clone(),
+                                    },
+                                );
+                            }
                         }
                     }
                 }
@@ -860,6 +900,15 @@ impl SessionManager {
             }
         }
         any
+    }
+
+    /// Drains all pending desktop notifications across every open session.
+    pub fn take_notifications(&mut self) -> Vec<crate::notify::DesktopNotification> {
+        let mut out = Vec::new();
+        for session in &mut self.sessions {
+            out.append(&mut session.pending_notifications);
+        }
+        out
     }
 }
 

@@ -73,6 +73,8 @@ pub struct TerminalGrid {
     kitty_keyboard_stack: Vec<u8>,
     modify_other_keys: u8,
     pending_responses: Vec<Vec<u8>>,
+    pending_notifications: Vec<crate::notify::DesktopNotification>,
+    bell_rang: bool,
     reported_cwd: Option<std::path::PathBuf>,
     screen_cleared: bool,
     scroll_top: usize,
@@ -134,6 +136,8 @@ impl TerminalGrid {
             kitty_keyboard_stack: Vec::new(),
             modify_other_keys: 0,
             pending_responses: Vec::new(),
+            pending_notifications: Vec::new(),
+            bell_rang: false,
             reported_cwd: None,
             screen_cleared: false,
             scroll_top: 0,
@@ -219,6 +223,16 @@ impl TerminalGrid {
     /// that must be written back to the PTY.
     pub fn take_responses(&mut self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.pending_responses)
+    }
+
+    /// Drains any pending desktop notifications emitted via OSC 9 / 777 / 99.
+    pub fn take_notifications(&mut self) -> Vec<crate::notify::DesktopNotification> {
+        std::mem::take(&mut self.pending_notifications)
+    }
+
+    /// Returns `true` once if a terminal BEL (`\x07`) was received since the last check.
+    pub fn take_bell(&mut self) -> bool {
+        std::mem::take(&mut self.bell_rang)
     }
 
     /// Drains the latest working directory announced by the shell via
@@ -1373,6 +1387,10 @@ impl Perform for TerminalGrid {
             self.reported_cwd = Some(cwd);
             return;
         }
+        if let Some(notif) = parse_osc_notification(params) {
+            self.pending_notifications.push(notif);
+            return;
+        }
         if params.len() >= 2 && params[1] == b"?" {
             match params[0] {
                 b"10" => {
@@ -1399,6 +1417,7 @@ impl Perform for TerminalGrid {
     fn execute(&mut self, byte: u8) {
         self.pending_zwj = false;
         match byte {
+            0x07 => self.bell_rang = true,
             b'\r' => self.cursor_col = 0,
             b'\n' | 0x0b | 0x0c => {
                 if let Some(w) = self.row_wrapped.get_mut(self.cursor_row) {
@@ -2285,6 +2304,53 @@ fn resolve_candidate_path(candidate: &str, cwd: &Path) -> Option<PathBuf> {
     }
 }
 
+fn parse_osc_notification(params: &[&[u8]]) -> Option<crate::notify::DesktopNotification> {
+    if params.is_empty() {
+        return None;
+    }
+    match params[0] {
+        // OSC 9;<message> (iTerm2 / Claude Code); excludes OSC 9;9;<cwd> and OSC 9;4;<progress>
+        b"9" if params.len() == 2 => {
+            let body = std::str::from_utf8(params[1]).ok()?.trim();
+            if body.is_empty() {
+                return None;
+            }
+            Some(crate::notify::DesktopNotification {
+                title: "Velt".to_string(),
+                body: body.to_string(),
+            })
+        }
+        // OSC 777;notify;<title>;<body> (urxvt / Ghostty / VTE)
+        b"777" if params.len() >= 4 && params[1].eq_ignore_ascii_case(b"notify") => {
+            let title = std::str::from_utf8(params[2]).ok()?.trim();
+            let body = std::str::from_utf8(params[3]).ok()?.trim();
+            if title.is_empty() && body.is_empty() {
+                return None;
+            }
+            Some(crate::notify::DesktopNotification {
+                title: if title.is_empty() {
+                    "Velt".to_string()
+                } else {
+                    title.to_string()
+                },
+                body: body.to_string(),
+            })
+        }
+        // OSC 99;<metadata>;<body> (Kitty desktop notification protocol)
+        b"99" if params.len() >= 3 => {
+            let body = std::str::from_utf8(params[2]).ok()?.trim();
+            if body.is_empty() {
+                return None;
+            }
+            Some(crate::notify::DesktopNotification {
+                title: "Velt".to_string(),
+                body: body.to_string(),
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Extracts a shell-reported working directory from `OSC 9;9;<path>` or `OSC 7;file://host/<path>`.
 fn parse_cwd_osc(params: &[&[u8]]) -> Option<std::path::PathBuf> {
     let join_rest = |rest: &[&[u8]]| -> String {
@@ -3123,5 +3189,34 @@ mod tests {
             editor_command_args("nvim", p, Some(42), None),
             ("nvim".to_string(), vec!["+42".to_string(), "/tmp/demo.rs".to_string()])
         );
+    }
+
+    #[test]
+    fn osc_notifications_and_bel_are_captured_without_conflicting_with_cwd() {
+        let fg = Rgb::new(220, 220, 220);
+        let bg = Rgb::new(10, 10, 10);
+        let mut grid = TerminalGrid::new(40, 3, fg, bg);
+
+        // OSC 9;9;<cwd> is CWD reporting, NOT a notification
+        grid.feed(b"\x1b]9;9;C:\\Users\\demo\x07");
+        assert!(grid.take_notifications().is_empty());
+        assert!(grid.take_reported_cwd().is_some());
+
+        // OSC 9;<msg>, OSC 777;notify;<title>;<body>, and OSC 99
+        grid.feed(b"\x1b]9;Claude finished\x07");
+        grid.feed(b"\x1b]777;notify;Build;All tests passed\x1b\\");
+        grid.feed(b"\x1b]99;i=1:d=0;Task ready\x1b\\");
+        let notes = grid.take_notifications();
+        assert_eq!(notes.len(), 3);
+        assert_eq!(notes[0].body, "Claude finished");
+        assert_eq!(notes[1].title, "Build");
+        assert_eq!(notes[1].body, "All tests passed");
+        assert_eq!(notes[2].body, "Task ready");
+
+        // BEL sets bell flag once
+        assert!(!grid.take_bell());
+        grid.feed(b"\x07");
+        assert!(grid.take_bell());
+        assert!(!grid.take_bell());
     }
 }

@@ -5,6 +5,7 @@ pub mod complete;
 pub mod config;
 pub mod history;
 pub mod input;
+pub mod notify;
 pub mod plugins;
 pub mod ports;
 pub mod session;
