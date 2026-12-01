@@ -97,6 +97,16 @@ pub fn format_hex_color(c: Rgb) -> String {
     format!("#{:02X}{:02X}{:02X}", c.r, c.g, c.b)
 }
 
+/// Curated editor presets cycled in Settings (`None` = OS default folder open).
+pub const EDITOR_PRESETS: &[(&str, Option<&str>)] = &[
+    ("Folder (Default)", None),
+    ("VS Code (code)", Some("code")),
+    ("Cursor (cursor)", Some("cursor")),
+    ("Windsurf", Some("windsurf")),
+    ("Zed (zed)", Some("zed")),
+    ("Sublime (subl)", Some("subl")),
+];
+
 /// Persistent user preferences stored locally in `config.ini` (zero dependencies).
 #[derive(Debug, Clone, PartialEq)]
 pub struct UserConfig {
@@ -107,6 +117,7 @@ pub struct UserConfig {
     pub syntax_flag: Rgb,
     pub font_name: Option<String>,
     pub font_size: f32,
+    pub editor: Option<String>,
     pub plugin_agy: bool,
     pub plugin_claude: bool,
     pub plugin_codex: bool,
@@ -122,6 +133,7 @@ impl Default for UserConfig {
             syntax_flag: DEFAULT_SYNTAX_FLAG,
             font_name: None,
             font_size: DEFAULT_FONT_SIZE,
+            editor: None,
             plugin_agy: false,
             plugin_claude: false,
             plugin_codex: false,
@@ -192,6 +204,13 @@ impl UserConfig {
                         }
                     }
                 }
+                "editor" => {
+                    if val.is_empty() || val.eq_ignore_ascii_case("auto") {
+                        cfg.editor = None;
+                    } else {
+                        cfg.editor = Some(val.to_string());
+                    }
+                }
                 "plugin_agy" => cfg.plugin_agy = val.eq_ignore_ascii_case("true"),
                 "plugin_claude" => cfg.plugin_claude = val.eq_ignore_ascii_case("true"),
                 "plugin_codex" => cfg.plugin_codex = val.eq_ignore_ascii_case("true"),
@@ -233,14 +252,16 @@ fn save_to_path(cfg: &UserConfig, path: &Path) -> std::io::Result<()> {
         .map(format_hex_color)
         .unwrap_or_else(|| "auto".to_string());
     let font_str = cfg.font_name.as_deref().unwrap_or("auto");
+    let editor_str = cfg.editor.as_deref().unwrap_or("auto");
     let body = format!(
-        "# Velt user preferences\naccent={}\nbg_terminal={}\nsyntax_command={}\nsyntax_flag={}\nfont_name={}\nfont_size={:.1}\nplugin_agy={}\nplugin_claude={}\nplugin_codex={}\n",
+        "# Velt user preferences\naccent={}\nbg_terminal={}\nsyntax_command={}\nsyntax_flag={}\nfont_name={}\nfont_size={:.1}\neditor={}\nplugin_agy={}\nplugin_claude={}\nplugin_codex={}\n",
         accent_str,
         format_hex_color(cfg.bg_terminal),
         format_hex_color(cfg.syntax_command),
         format_hex_color(cfg.syntax_flag),
         font_str,
         cfg.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE),
+        editor_str,
         cfg.plugin_agy,
         cfg.plugin_claude,
         cfg.plugin_codex,

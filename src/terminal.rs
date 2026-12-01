@@ -3,7 +3,6 @@ use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
-#[cfg(not(target_os = "windows"))]
 use std::process::Command;
 use vte::{Params, Parser, Perform};
 
@@ -20,6 +19,7 @@ pub struct Cell {
     pub dim: bool,
     pub underline: bool,
     pub inverse: bool,
+    pub hyperlink_id: u16,
 }
 
 impl Cell {
@@ -32,6 +32,7 @@ impl Cell {
             dim: false,
             underline: false,
             inverse: false,
+            hyperlink_id: 0,
         }
     }
 }
@@ -62,6 +63,8 @@ pub struct TerminalGrid {
     cur_dim: bool,
     cur_underline: bool,
     cur_inverse: bool,
+    cur_hyperlink_id: u16,
+    hyperlinks: Vec<String>,
     alt_screen: bool,
     mouse_tracking_modes: u8,
     sgr_mouse: bool,
@@ -121,6 +124,8 @@ impl TerminalGrid {
             cur_dim: false,
             cur_underline: false,
             cur_inverse: false,
+            cur_hyperlink_id: 0,
+            hyperlinks: Vec::new(),
             alt_screen: false,
             mouse_tracking_modes: 0,
             sgr_mouse: false,
@@ -368,6 +373,176 @@ impl TerminalGrid {
             lines.pop();
         }
         lines.join("\n")
+    }
+
+    fn is_abs_line_wrapped(&self, abs_line: usize) -> bool {
+        if self.alt_screen {
+            return self.row_wrapped.get(abs_line).copied().unwrap_or(false);
+        }
+        let Some(virtual_idx) = abs_line.checked_sub(self.evicted_lines) else {
+            return false;
+        };
+        if virtual_idx < self.scrollback_wrapped.len() {
+            self.scrollback_wrapped[virtual_idx]
+        } else {
+            self.row_wrapped
+                .get(virtual_idx - self.scrollback_wrapped.len())
+                .copied()
+                .unwrap_or(false)
+        }
+    }
+
+    /// Returns inclusive `(start_col, end_col)` of the word/token under `(screen_row, col)`
+    /// for double-click selection.
+    pub fn word_bounds_at(
+        &self,
+        screen_row: usize,
+        col: usize,
+        scroll_offset: usize,
+    ) -> Option<(usize, usize)> {
+        let row = self.visible_row(screen_row, scroll_offset)?;
+        if row.is_empty() {
+            return None;
+        }
+        let mut c = col.min(row.len() - 1);
+        if row[c].ch == '\0' && c > 0 {
+            c -= 1;
+        }
+        let classify = |ch: char| -> u8 {
+            if ch == ' ' {
+                0
+            } else if ch.is_alphanumeric()
+                || matches!(ch, '_' | '-' | '.' | '/' | '\\' | ':' | '~' | '@')
+            {
+                1
+            } else {
+                2
+            }
+        };
+        let target_class = classify(row[c].ch);
+        let target_ch = row[c].ch;
+        let matches_target = |ch: char| -> bool {
+            if target_class == 2 {
+                ch == target_ch
+            } else {
+                classify(ch) == target_class
+            }
+        };
+
+        let mut start = c;
+        while start > 0 {
+            let prev = start - 1;
+            let check = if row[prev].ch == '\0' && prev > 0 {
+                prev - 1
+            } else {
+                prev
+            };
+            if matches_target(row[check].ch) {
+                start = check;
+            } else {
+                break;
+            }
+        }
+
+        let mut end = c;
+        if end + 1 < row.len() && row[end + 1].ch == '\0' {
+            end += 1;
+        }
+        while end + 1 < row.len() {
+            let next = end + 1;
+            if matches_target(row[next].ch) {
+                end = next;
+                if end + 1 < row.len() && row[end + 1].ch == '\0' {
+                    end += 1;
+                }
+            } else {
+                break;
+            }
+        }
+        Some((start, end))
+    }
+
+    /// Returns inclusive `((start_abs_line, 0), (end_abs_line, end_col))` for triple-click
+    /// selection, expanding across soft-wrapped rows of the same logical line.
+    pub fn line_abs_bounds_at(
+        &self,
+        screen_row: usize,
+        scroll_offset: usize,
+    ) -> Option<((usize, usize), (usize, usize))> {
+        self.visible_row(screen_row, scroll_offset)?;
+        let abs = self.screen_row_to_abs_line(screen_row, scroll_offset);
+        let min_abs = if self.alt_screen { 0 } else { self.evicted_lines };
+        let max_abs = if self.alt_screen {
+            self.rows.saturating_sub(1)
+        } else {
+            self.evicted_lines + self.scrollback.len() + self.rows.saturating_sub(1)
+        };
+
+        let mut start_abs = abs;
+        while start_abs > min_abs && self.is_abs_line_wrapped(start_abs - 1) {
+            start_abs -= 1;
+        }
+        let mut end_abs = abs;
+        while end_abs < max_abs && self.is_abs_line_wrapped(end_abs) {
+            end_abs += 1;
+        }
+
+        let end_col = self
+            .row_at_abs_line(end_abs)
+            .and_then(|row| {
+                row.iter()
+                    .rposition(|c| c.ch != ' ' && c.ch != '\0')
+                    .map(|idx| {
+                        if idx + 1 < row.len() && row[idx + 1].ch == '\0' {
+                            idx + 1
+                        } else {
+                            idx
+                        }
+                    })
+            })
+            .unwrap_or(0);
+        Some(((start_abs, 0), (end_abs, end_col)))
+    }
+
+    fn intern_hyperlink(&mut self, uri: &str) -> u16 {
+        const MAX_HYPERLINKS: usize = 4096;
+        if let Some(pos) = self.hyperlinks.iter().position(|existing| existing == uri) {
+            return (pos + 1) as u16;
+        }
+        if self.hyperlinks.len() >= MAX_HYPERLINKS {
+            return 0;
+        }
+        self.hyperlinks.push(uri.to_string());
+        self.hyperlinks.len() as u16
+    }
+
+    /// Returns the OSC 8 hyperlink under `(screen_row, col)`, if any.
+    pub fn hyperlink_at(
+        &self,
+        screen_row: usize,
+        col: usize,
+        scroll_offset: usize,
+    ) -> Option<DetectedLink> {
+        let row = self.visible_row(screen_row, scroll_offset)?;
+        let id = row.get(col)?.hyperlink_id;
+        if id == 0 {
+            return None;
+        }
+        let uri = self.hyperlinks.get((id - 1) as usize)?;
+        let mut col_start = col;
+        while col_start > 0 && row[col_start - 1].hyperlink_id == id {
+            col_start -= 1;
+        }
+        let mut col_end = col + 1;
+        while col_end < row.len() && row[col_end].hyperlink_id == id {
+            col_end += 1;
+        }
+        let target = parse_osc8_target(uri)?;
+        Some(DetectedLink {
+            col_start,
+            col_end,
+            target,
+        })
     }
 
     /// Dumps the full scrollback + visible screen as plain text for local session persistence.
@@ -920,6 +1095,7 @@ impl TerminalGrid {
             self.cursor_visible = true;
             self.auto_wrap = true;
             self.app_cursor_keys = false;
+            self.cur_hyperlink_id = 0;
             self.kitty_keyboard_stack.clear();
             self.modify_other_keys = 0;
         }
@@ -1128,6 +1304,7 @@ impl Perform for TerminalGrid {
             dim: self.cur_dim,
             underline: self.cur_underline,
             inverse: self.cur_inverse,
+            hyperlink_id: self.cur_hyperlink_id,
         };
         let blank = Cell::blank(self.default_fg, self.default_bg);
         if let Some(row) = self.cells.get_mut(self.cursor_row) {
@@ -1154,6 +1331,7 @@ impl Perform for TerminalGrid {
                     dim: self.cur_dim,
                     underline: self.cur_underline,
                     inverse: self.cur_inverse,
+                    hyperlink_id: self.cur_hyperlink_id,
                 };
             }
         }
@@ -1182,6 +1360,15 @@ impl Perform for TerminalGrid {
     }
 
     fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
+        if params.len() >= 3 && params[0] == b"8" {
+            let uri = std::str::from_utf8(params[2]).unwrap_or("").trim();
+            if uri.is_empty() {
+                self.cur_hyperlink_id = 0;
+            } else if is_safe_browser_url(uri) || uri.to_ascii_lowercase().starts_with("file://") {
+                self.cur_hyperlink_id = self.intern_hyperlink(uri);
+            }
+            return;
+        }
         if let Some(cwd) = parse_cwd_osc(params) {
             self.reported_cwd = Some(cwd);
             return;
@@ -1623,15 +1810,28 @@ pub struct SearchMatch {
 /// Clickable link target detected in terminal output (local path or HTTP/HTTPS URL).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkTarget {
-    Path { resolved: PathBuf, is_file: bool },
+    Path {
+        resolved: PathBuf,
+        is_file: bool,
+        line: Option<u32>,
+        col: Option<u32>,
+    },
     Url(String),
 }
 
 impl LinkTarget {
     pub fn directory_to_open(&self) -> Option<&Path> {
         match self {
-            Self::Path { resolved, is_file: true } => resolved.parent(),
-            Self::Path { resolved, is_file: false } => Some(resolved.as_path()),
+            Self::Path {
+                resolved,
+                is_file: true,
+                ..
+            } => resolved.parent(),
+            Self::Path {
+                resolved,
+                is_file: false,
+                ..
+            } => Some(resolved.as_path()),
             Self::Url(_) => None,
         }
     }
@@ -1642,6 +1842,71 @@ pub struct DetectedLink {
     pub col_start: usize,
     pub col_end: usize,
     pub target: LinkTarget,
+}
+
+fn parse_osc8_target(uri: &str) -> Option<LinkTarget> {
+    if is_safe_browser_url(uri) {
+        return Some(LinkTarget::Url(uri.to_string()));
+    }
+    let lower = uri.to_ascii_lowercase();
+    if !lower.starts_with("file://") || uri.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let without_scheme = &uri[7..];
+    let raw_path = if let Some(rest) = without_scheme.strip_prefix("localhost/") {
+        format!("/{rest}")
+    } else if without_scheme.starts_with('/') {
+        without_scheme.to_string()
+    } else if let Some((_, path_part)) = without_scheme.split_once('/') {
+        format!("/{path_part}")
+    } else {
+        return None;
+    };
+    let decoded = percent_decode_uri(&raw_path);
+    let normalized = if decoded.len() >= 3
+        && decoded.as_bytes()[0] == b'/'
+        && decoded.as_bytes()[1].is_ascii_alphabetic()
+        && decoded.as_bytes()[2] == b':'
+    {
+        &decoded[1..]
+    } else {
+        decoded.as_str()
+    };
+    let (clean_path, line, col) = match strip_line_col_suffix(normalized) {
+        Some((p, suffix)) => {
+            let (l, c) = parse_line_col_suffix(suffix);
+            (p, l, c)
+        }
+        None => (normalized, None, None),
+    };
+    let resolved = PathBuf::from(clean_path);
+    let is_file = resolved.metadata().map(|m| m.is_file()).unwrap_or(true);
+    Some(LinkTarget::Path {
+        resolved,
+        is_file,
+        line,
+        col,
+    })
+}
+
+fn percent_decode_uri(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Detects either an HTTP/HTTPS URL or an existing filesystem path under `col`.
@@ -1665,13 +1930,47 @@ pub fn detect_link_at_col(row: &[Cell], col: usize, cwd: &Path) -> Option<Detect
         target: LinkTarget::Path {
             resolved: p.resolved,
             is_file: p.is_file,
+            line: p.line,
+            col: p.col,
         },
     })
 }
 
 /// Opens the directory for a path link or the browser for a URL.
 pub fn open_link(target: &LinkTarget) -> io::Result<()> {
+    open_link_with_editor(target, None)
+}
+
+/// Opens a file link in `editor` (jumping to `line:col` when available), or falls back to
+/// opening the directory in the OS file manager / URL in the browser.
+pub fn open_link_with_editor(target: &LinkTarget, editor: Option<&str>) -> io::Result<()> {
     match target {
+        LinkTarget::Path {
+            resolved,
+            is_file: true,
+            line,
+            col,
+        } => {
+            if let Some(ed) = editor.map(str::trim).filter(|s| !s.is_empty()) {
+                let canonical = crate::complete::strip_verbatim_prefix(
+                    resolved.canonicalize().unwrap_or_else(|_| resolved.clone()),
+                );
+                if spawn_editor(ed, &canonical, *line, *col).is_ok() {
+                    return Ok(());
+                }
+            }
+            let directory = target.directory_to_open().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "path has no parent directory")
+            })?;
+            let directory = crate::complete::strip_verbatim_prefix(directory.canonicalize()?);
+            if !directory.metadata()?.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "expected a directory",
+                ));
+            }
+            open_with_system(directory.as_os_str())
+        }
         LinkTarget::Path { .. } => {
             let directory = target.directory_to_open().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "path has no parent directory")
@@ -1687,6 +1986,71 @@ pub fn open_link(target: &LinkTarget) -> io::Result<()> {
         }
         LinkTarget::Url(url) if is_safe_browser_url(url) => open_with_system(OsStr::new(url)),
         LinkTarget::Url(_) => Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid URL")),
+    }
+}
+
+/// Builds `(program, args)` to open `path` at optional `line`/`col` in `editor`.
+pub fn editor_command_args(
+    editor: &str,
+    path: &Path,
+    line: Option<u32>,
+    col: Option<u32>,
+) -> (String, Vec<String>) {
+    let ed = editor.trim();
+    let lower = Path::new(ed)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(ed)
+        .to_ascii_lowercase();
+    let path_str = path.to_string_lossy().into_owned();
+    let with_loc = match (line, col) {
+        (Some(l), Some(c)) => format!("{path_str}:{l}:{c}"),
+        (Some(l), None) => format!("{path_str}:{l}"),
+        _ => path_str.clone(),
+    };
+    let args = match lower.as_str() {
+        "code" | "code-insiders" | "cursor" | "windsurf" | "codium" | "antigravity" | "agy" => {
+            vec!["-g".to_string(), with_loc]
+        }
+        "zed" | "subl" | "sublime_text" => vec![with_loc],
+        "vim" | "nvim" | "vi" | "nano" => {
+            if let Some(l) = line {
+                vec![format!("+{l}"), path_str]
+            } else {
+                vec![path_str]
+            }
+        }
+        _ => vec![path_str],
+    };
+    (ed.to_string(), args)
+}
+
+fn spawn_editor(editor: &str, path: &Path, line: Option<u32>, col: Option<u32>) -> io::Result<()> {
+    let (program, args) = editor_command_args(editor, path, line, col);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if Command::new(&program)
+            .args(&args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .is_ok()
+        {
+            return Ok(());
+        }
+        // Windows CLI shims (code.cmd, cursor.cmd, etc.) require cmd /C resolution.
+        Command::new("cmd")
+            .arg("/C")
+            .arg(&program)
+            .args(&args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map(|_| ())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Command::new(&program).args(&args).spawn().map(|_| ())
     }
 }
 
@@ -1755,6 +2119,8 @@ pub struct DetectedPath {
     pub col_end: usize,
     pub resolved: PathBuf,
     pub is_file: bool,
+    pub line: Option<u32>,
+    pub col: Option<u32>,
 }
 
 /// Detects an existing file or directory path under `col` on a terminal row.
@@ -1829,7 +2195,13 @@ fn detect_path_in_span(
 ) -> Option<DetectedPath> {
     let raw = link_text(&row[start..end]);
     let trimmed = raw.trim_end_matches([',', ';', '.']);
-    let path = strip_line_col_suffix(trimmed).map_or(trimmed, |(path, _)| path);
+    let (path, line, parsed_col) = match strip_line_col_suffix(trimmed) {
+        Some((p, suffix)) => {
+            let (l, c) = parse_line_col_suffix(suffix);
+            (p, l, c)
+        }
+        None => (trimmed, None, None),
+    };
     let col_end = end - (raw.len() - trimmed.len());
 
     if col >= col_end || (!looks_like_fs_path(path) && !looks_like_local_filename(path)) {
@@ -1842,7 +2214,16 @@ fn detect_path_in_span(
         col_end,
         is_file: metadata.is_file(),
         resolved,
+        line,
+        col: parsed_col,
     })
+}
+
+fn parse_line_col_suffix(suffix: &str) -> (Option<u32>, Option<u32>) {
+    let mut parts = suffix.split(':').filter(|s| !s.is_empty());
+    let line = parts.next().and_then(|s| s.parse::<u32>().ok());
+    let col = parts.next().and_then(|s| s.parse::<u32>().ok());
+    (line, col)
 }
 
 fn looks_like_fs_path(s: &str) -> bool {
@@ -2112,6 +2493,8 @@ mod tests {
             LinkTarget::Path {
                 resolved: dir,
                 is_file: false,
+                line: None,
+                col: None,
             }
         );
         assert!(detect_link_at_col(row, 0, &cwd).is_none());
@@ -2125,6 +2508,8 @@ mod tests {
             LinkTarget::Path {
                 resolved: file,
                 is_file: true,
+                line: Some(42),
+                col: Some(3),
             }
         );
 
@@ -2135,6 +2520,8 @@ mod tests {
             LinkTarget::Path {
                 resolved: cwd.join("README"),
                 is_file: true,
+                line: None,
+                col: None,
             }
         );
         std::fs::remove_dir_all(&cwd).unwrap();
@@ -2655,5 +3042,86 @@ mod tests {
         assert_eq!(r1[1].ch, '\0');
         g_wide.resize(10, 3);
         assert_eq!(g_wide.extract_selection((0, 0), (0, 9), 0), "abc✨def");
+    }
+
+    #[test]
+    fn double_and_triple_click_select_word_and_soft_wrapped_logical_line() {
+        let fg = Rgb::new(220, 220, 220);
+        let bg = Rgb::new(10, 10, 10);
+        let mut grid = TerminalGrid::new(14, 4, fg, bg);
+        grid.feed(b"open src/main.rs:42 now\r\nsecond");
+
+        // Double-click inside "src/main.rs:42" selects the whole token on row 0 ("open src/main." wrapped).
+        let mut g2 = TerminalGrid::new(30, 3, fg, bg);
+        g2.feed(b"open (src/main.rs:42) ok");
+        let (c0, c1) = g2.word_bounds_at(0, 10, 0).unwrap();
+        assert_eq!(g2.extract_selection((0, c0), (0, c1), 0), "src/main.rs:42");
+
+        // Triple-click on row 1 of a soft-wrapped logical line selects both wrapped rows.
+        let (start, end) = grid.line_abs_bounds_at(1, 0).unwrap();
+        assert_eq!(start, (0, 0));
+        assert_eq!(end.0, 1);
+        assert_eq!(
+            grid.extract_abs_selection(start, end),
+            "open src/main.\nrs:42 now"
+        );
+
+        // Triple-click on hard-newlined "second" selects only that line.
+        let (s2, e2) = grid.line_abs_bounds_at(2, 0).unwrap();
+        assert_eq!(s2, (2, 0));
+        assert_eq!(e2, (2, 5));
+        assert_eq!(grid.extract_abs_selection(s2, e2), "second");
+    }
+
+    #[test]
+    fn osc8_hyperlinks_and_editor_command_args_work_for_urls_and_file_lines() {
+        let fg = Rgb::new(220, 220, 220);
+        let bg = Rgb::new(10, 10, 10);
+        let mut grid = TerminalGrid::new(40, 3, fg, bg);
+
+        // OSC 8 HTTP hyperlink
+        grid.feed(b"see \x1b]8;;https://example.com/docs\x1b\\Docs\x1b]8;;\x1b\\ ok");
+        let link = grid.hyperlink_at(0, 5, 0).unwrap();
+        assert_eq!(link.col_start, 4);
+        assert_eq!(link.col_end, 8);
+        assert_eq!(
+            link.target,
+            LinkTarget::Url("https://example.com/docs".to_string())
+        );
+        assert!(grid.hyperlink_at(0, 9, 0).is_none());
+
+        // OSC 8 file:// hyperlink with line:col
+        grid.feed(b"\r\n\x1b]8;;file:///tmp/demo.rs:42:7\x07demo.rs\x1b]8;;\x07");
+        let fl = grid.hyperlink_at(1, 2, 0).unwrap();
+        assert_eq!(fl.col_start, 0);
+        assert_eq!(fl.col_end, 7);
+        assert_eq!(
+            fl.target,
+            LinkTarget::Path {
+                resolved: PathBuf::from("/tmp/demo.rs"),
+                is_file: true,
+                line: Some(42),
+                col: Some(7),
+            }
+        );
+
+        // Editor command arg formatting for VS Code / Cursor, Zed, and Neovim
+        let p = Path::new("/tmp/demo.rs");
+        assert_eq!(
+            editor_command_args("code", p, Some(42), Some(7)),
+            ("code".to_string(), vec!["-g".to_string(), "/tmp/demo.rs:42:7".to_string()])
+        );
+        assert_eq!(
+            editor_command_args("cursor", p, Some(42), None),
+            ("cursor".to_string(), vec!["-g".to_string(), "/tmp/demo.rs:42".to_string()])
+        );
+        assert_eq!(
+            editor_command_args("zed", p, Some(42), None),
+            ("zed".to_string(), vec!["/tmp/demo.rs:42".to_string()])
+        );
+        assert_eq!(
+            editor_command_args("nvim", p, Some(42), None),
+            ("nvim".to_string(), vec!["+42".to_string(), "/tmp/demo.rs".to_string()])
+        );
     }
 }

@@ -7,8 +7,8 @@ use my_warp::complete::{
     CompletionItem, CompletionKind, PathCommandIndex,
 };
 use my_warp::config::{
-    parse_hex_color, UserConfig, DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MIN_FONT_SIZE, PRESET_ACCENTS,
-    THEME_PRESETS,
+    parse_hex_color, UserConfig, DEFAULT_FONT_SIZE, EDITOR_PRESETS, MAX_FONT_SIZE, MIN_FONT_SIZE,
+    PRESET_ACCENTS, THEME_PRESETS,
 };
 use my_warp::history::HistoryStore;
 use my_warp::input::InputBar;
@@ -18,12 +18,14 @@ use my_warp::session::SessionManager;
 use my_warp::shell::{default_shell, discover_shells, ShellProfile};
 use my_warp::snippets::SnippetStore;
 use my_warp::terminal::{
-    detect_link_at_col, open_link, open_url_in_browser, DetectedLink, LinkTarget, TerminalGrid,
+    detect_link_at_col, open_link_with_editor, open_url_in_browser, DetectedLink, LinkTarget,
+    TerminalGrid,
 };
 use my_warp::theme::{Theme, UserIdentity};
 use my_warp::ui::{
     acp_caret_at, acp_selected_text, build_app_icon_rgba, discover_system_mono_fonts, render_app,
-    FontRenderer, HitTarget, Layout, Rect, ResizeHandle, SettingsField, SystemFont, UiState,
+    scroll_to_bottom_pill_rect, scrollbar_y_to_offset, terminal_scrollbar_rects, FontRenderer,
+    HitTarget, Layout, Rect, ResizeHandle, SettingsField, SystemFont, UiState,
 };
 use my_warp::updater::{
     check_latest_release, cleanup_old_binary, download_and_install_update, relaunch_exe,
@@ -91,6 +93,7 @@ struct App {
     modifiers: ModifiersState,
     cursor_pos: (u32, u32),
     last_session_click: Option<(usize, Instant)>,
+    last_term_click: Option<((usize, usize), Instant, u8)>,
     wheel_scroll: WheelScrollAccumulator,
     sync_output_since: Option<Instant>,
 }
@@ -219,6 +222,7 @@ impl App {
             modifiers: ModifiersState::empty(),
             cursor_pos: (0, 0),
             last_session_click: None,
+            last_term_click: None,
             wheel_scroll: WheelScrollAccumulator::default(),
             sync_output_since: None,
         };
@@ -1011,6 +1015,23 @@ impl App {
         {
             if let Some(sess) = self.sessions.active() {
                 if !sess.grid.is_alt_screen() {
+                    if sess.scroll_offset > 0
+                        && scroll_to_bottom_pill_rect(active_vp).contains(px, py)
+                    {
+                        return HitTarget::ScrollToBottom;
+                    }
+                    if let Some((track, _)) = terminal_scrollbar_rects(
+                        active_vp,
+                        sess.grid.scrollback_len(),
+                        sess.grid.rows(),
+                        sess.scroll_offset,
+                    ) {
+                        let hit_track =
+                            Rect::new(track.x.saturating_sub(3), track.y, track.w + 6, track.h);
+                        if hit_track.contains(px, py) {
+                            return HitTarget::TerminalScrollbar;
+                        }
+                    }
                     let ch = self.font.cell_h;
                     for row_idx in 0..sess.grid.rows() {
                         let abs_line = sess
@@ -1075,8 +1096,13 @@ impl App {
             self.font.cell_h,
         )?;
         let sess = self.sessions.active()?;
-        let cells = sess.grid.visible_row(row, sess.scroll_offset)?;
-        let link = detect_link_at_col(cells, col, &sess.cwd)?;
+        let link = sess
+            .grid
+            .hyperlink_at(row, col, sess.scroll_offset)
+            .or_else(|| {
+                let cells = sess.grid.visible_row(row, sess.scroll_offset)?;
+                detect_link_at_col(cells, col, &sess.cwd)
+            })?;
         let abs_line = sess.grid.screen_row_to_abs_line(row, sess.scroll_offset);
         Some((row, (abs_line, col), link))
     }
@@ -1089,6 +1115,19 @@ impl App {
                 next_span = Some((row, link.col_start, link.col_end));
                 next_label = match link.target {
                     LinkTarget::Url(url) => Some(format!("Click to open URL: {url}")),
+                    LinkTarget::Path {
+                        ref resolved,
+                        is_file: true,
+                        line,
+                        ..
+                    } if self.config.editor.is_some() => {
+                        let ed = self.config.editor.as_deref().unwrap_or("");
+                        let loc = match line {
+                            Some(l) => format!("{}:{l}", resolved.display()),
+                            None => resolved.display().to_string(),
+                        };
+                        Some(format!("Click to open in {ed}: {loc}"))
+                    }
                     path => path
                         .directory_to_open()
                         .map(|folder| format!("Click to open folder: {}", folder.display())),
@@ -1567,6 +1606,18 @@ impl App {
             HitTarget::SettingsFontNext => self.cycle_font(1),
             HitTarget::SettingsSizeDown => self.adjust_font_size(-1.0),
             HitTarget::SettingsSizeUp => self.adjust_font_size(1.0),
+            HitTarget::SettingsEditorCycle => {
+                let current = self.config.editor.as_deref();
+                let next_idx = EDITOR_PRESETS
+                    .iter()
+                    .position(|(_, cmd)| *cmd == current)
+                    .map(|i| (i + 1) % EDITOR_PRESETS.len())
+                    .unwrap_or(0);
+                let (label, cmd) = EDITOR_PRESETS[next_idx];
+                self.config.editor = cmd.map(str::to_string);
+                let _ = self.config.save();
+                self.ui.toast = Some(format!("Click-to-open editor: {label}"));
+            }
             HitTarget::SettingsPluginAgy => {
                 self.config.plugin_agy = !self.config.plugin_agy;
                 let _ = self.config.save();
@@ -1743,6 +1794,33 @@ impl App {
                     }
                 }
             }
+            HitTarget::ScrollToBottom => {
+                self.ui.picker_open = false;
+                self.ui.palette.open = false;
+                self.ui.acp_focused = false;
+                self.ui.acp_dropdown_open = false;
+                if let Some(sess) = self.sessions.active_mut() {
+                    sess.scroll_to_bottom();
+                }
+            }
+            HitTarget::TerminalScrollbar => {
+                self.ui.picker_open = false;
+                self.ui.palette.open = false;
+                self.ui.acp_focused = false;
+                self.ui.acp_dropdown_open = false;
+                let active_vp = self.active_pane_rect();
+                if let Some(sess) = self.sessions.active_mut() {
+                    if let Some((track, _)) = terminal_scrollbar_rects(
+                        active_vp,
+                        sess.grid.scrollback_len(),
+                        sess.grid.rows(),
+                        sess.scroll_offset,
+                    ) {
+                        sess.scroll_offset =
+                            scrollbar_y_to_offset(track, py, sess.grid.scrollback_len());
+                    }
+                }
+            }
             HitTarget::TerminalViewport => {
                 self.ui.picker_open = false;
                 self.ui.palette.open = false;
@@ -1754,10 +1832,12 @@ impl App {
                     if left_vp.contains(px, py) && self.sessions.active_index() != left_idx {
                         self.sessions.select(left_idx);
                         self.ui.clear_selection();
+                        self.last_term_click = None;
                     } else if right_vp.contains(px, py) && self.sessions.active_index() != right_idx
                     {
                         self.sessions.select(right_idx);
                         self.ui.clear_selection();
+                        self.last_term_click = None;
                     }
                 }
                 let active_vp = self.active_pane_rect();
@@ -1765,11 +1845,63 @@ impl App {
                     self.sessions.active(),
                     Layout::pixel_to_cell_in(active_vp, px, py, self.font.cell_w, self.font.cell_h),
                 ) {
-                    let anchor = (sess.grid.screen_row_to_abs_line(row, sess.scroll_offset), col);
+                    let abs_line = sess.grid.screen_row_to_abs_line(row, sess.scroll_offset);
+                    let anchor = (abs_line, col);
+                    let now = Instant::now();
+                    let click_count = match self.last_term_click {
+                        Some(((prev_line, prev_col), prev_t, prev_n))
+                            if now.duration_since(prev_t) <= Duration::from_millis(400)
+                                && prev_line == abs_line
+                                && prev_col.abs_diff(col) <= 1 =>
+                        {
+                            if prev_n >= 3 {
+                                1
+                            } else {
+                                prev_n + 1
+                            }
+                        }
+                        _ => 1,
+                    };
+                    self.last_term_click = Some((anchor, now, click_count));
                     self.ui.acp_selection = None;
-                    self.ui.selection_start = Some(anchor);
-                    self.ui.selection_end = Some(anchor);
-                    self.ui.selecting = true;
+
+                    match click_count {
+                        2 => {
+                            if let Some((c0, c1)) =
+                                sess.grid.word_bounds_at(row, col, sess.scroll_offset)
+                            {
+                                let a = (abs_line, c0);
+                                let b = (abs_line, c1);
+                                self.ui.selection_start = Some(a);
+                                self.ui.selection_end = Some(b);
+                                self.ui.selecting = false;
+                                let text = sess.grid.extract_abs_selection(a, b);
+                                if !text.is_empty() && copy_text(&text) {
+                                    self.ui.toast =
+                                        Some("Copied word to clipboard!".to_string());
+                                }
+                            }
+                        }
+                        3 => {
+                            if let Some((a, b)) =
+                                sess.grid.line_abs_bounds_at(row, sess.scroll_offset)
+                            {
+                                self.ui.selection_start = Some(a);
+                                self.ui.selection_end = Some(b);
+                                self.ui.selecting = false;
+                                let text = sess.grid.extract_abs_selection(a, b);
+                                if !text.is_empty() && copy_text(&text) {
+                                    self.ui.toast =
+                                        Some("Copied line to clipboard!".to_string());
+                                }
+                            }
+                        }
+                        _ => {
+                            self.ui.selection_start = Some(anchor);
+                            self.ui.selection_end = Some(anchor);
+                            self.ui.selecting = true;
+                        }
+                    }
                 }
             }
             _ => {
@@ -1826,7 +1958,10 @@ impl App {
                 if self.hit_test_all(px, py, suggestions.len()) == HitTarget::TerminalViewport {
                     if let Some((_, cell, link)) = self.terminal_link_at_cursor() {
                         if cell == a {
-                            if let Err(err) = open_link(&link.target) {
+                            if let Err(err) = open_link_with_editor(
+                                &link.target,
+                                self.config.editor.as_deref(),
+                            ) {
                                 self.ui.toast = Some(format!("Could not open link: {err}"));
                             }
                         }

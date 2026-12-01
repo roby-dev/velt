@@ -130,6 +130,7 @@ pub enum HitTarget {
     SettingsFontNext,
     SettingsSizeDown,
     SettingsSizeUp,
+    SettingsEditorCycle,
     SettingsPluginAgy,
     SettingsPluginClaude,
     SettingsPluginCodex,
@@ -150,6 +151,8 @@ pub enum HitTarget {
     AcpPermissionReject,
     ResizeSidebar,
     ResizeAcp,
+    ScrollToBottom,
+    TerminalScrollbar,
     TerminalViewport,
     InputBar,
     None,
@@ -438,6 +441,14 @@ impl Layout {
     pub fn settings_size_up_rect(&self) -> Rect {
         let p = self.settings_panel();
         Rect::new(p.x + 266, p.y + 348, 30, 28)
+    }
+
+    /// 1-click editor selector button on the same row as Font Size (`Folder` / `code` / `cursor` / `zed`...).
+    pub fn settings_editor_rect(&self) -> Rect {
+        let p = self.settings_panel();
+        let x = p.x + 308;
+        let w = (p.x + p.w).saturating_sub(x + 20);
+        Rect::new(x, p.y + 348, w, 28)
     }
 
     pub fn settings_reset_rect(&self) -> Rect {
@@ -761,6 +772,9 @@ impl Layout {
                 }
                 if self.settings_size_up_rect().contains(px, py) {
                     return HitTarget::SettingsSizeUp;
+                }
+                if self.settings_editor_rect().contains(px, py) {
+                    return HitTarget::SettingsEditorCycle;
                 }
                 let (p_agy, p_claude, p_codex) = self.settings_plugin_rects();
                 if p_agy.contains(px, py) {
@@ -2567,6 +2581,92 @@ fn render_session_pane(
             );
         }
     }
+
+    if !sess.grid.is_alt_screen() {
+        if let Some((track, thumb)) = terminal_scrollbar_rects(
+            vp,
+            sess.grid.scrollback_len(),
+            sess.grid.rows(),
+            sess.scroll_offset,
+        ) {
+            canvas.fill_rect(track, theme.bg_sidebar);
+            let thumb_color = if is_focused
+                && (sess.scroll_offset > 0 || ui.hovered == HitTarget::TerminalScrollbar)
+            {
+                user.accent.lerp(theme.fg_primary, 40)
+            } else {
+                theme.border.lerp(theme.fg_muted, 90)
+            };
+            canvas.fill_rect(thumb, thumb_color);
+        }
+
+        if is_focused && sess.scroll_offset > 0 {
+            let pill = scroll_to_bottom_pill_rect(vp);
+            if pill.w > 0 && pill.h > 0 {
+                let hovered = ui.hovered == HitTarget::ScrollToBottom;
+                let pill_bg = if hovered {
+                    theme.bg_sidebar.lerp(user.accent, 55)
+                } else {
+                    theme.bg_sidebar.lerp(theme.bg_terminal, 40)
+                };
+                canvas.fill_rect(pill, pill_bg);
+                canvas.stroke_rect(pill, user.accent);
+                font.draw_text(
+                    canvas,
+                    (pill.x + 12) as i32,
+                    (pill.y + 5) as i32,
+                    FONT_SIZE_SMALL,
+                    theme.fg_primary,
+                    "↓ Bottom",
+                    (pill.x + pill.w - 4) as i32,
+                );
+            }
+        }
+    }
+}
+
+/// Computes `(track_rect, thumb_rect)` for the terminal scrollback scrollbar.
+/// Returns `None` when there is no scrollback history or the viewport is too small.
+pub fn terminal_scrollbar_rects(
+    vp: Rect,
+    scrollback_len: usize,
+    visible_rows: usize,
+    scroll_offset: usize,
+) -> Option<(Rect, Rect)> {
+    if scrollback_len == 0 || vp.w < 40 || vp.h < 32 {
+        return None;
+    }
+    let track = Rect::new(vp.x + vp.w - 8, vp.y + 6, 5, vp.h - 12);
+    let total_rows = scrollback_len.saturating_add(visible_rows.max(1));
+    let thumb_h = ((track.h as u64 * visible_rows.max(1) as u64) / total_rows as u64)
+        .max(20)
+        .min(track.h as u64) as u32;
+    let max_travel = track.h.saturating_sub(thumb_h);
+    let clamped_offset = scroll_offset.min(scrollback_len);
+    let from_top = scrollback_len - clamped_offset;
+    let thumb_y = track.y + ((max_travel as u64 * from_top as u64) / scrollback_len as u64) as u32;
+    let thumb = Rect::new(track.x, thumb_y, track.w, thumb_h);
+    Some((track, thumb))
+}
+
+/// Computes the floating `"↓ Bottom"` pill rect in the bottom-right corner of `vp`.
+pub fn scroll_to_bottom_pill_rect(vp: Rect) -> Rect {
+    let w = 88u32;
+    let h = 24u32;
+    if vp.w < w + 20 || vp.h < h + 16 {
+        return Rect::new(0, 0, 0, 0);
+    }
+    Rect::new(vp.x + vp.w - w - 14, vp.y + vp.h - h - 10, w, h)
+}
+
+/// Maps a vertical click coordinate `py` on the scrollbar track to a `scroll_offset`.
+pub fn scrollbar_y_to_offset(track: Rect, py: u32, scrollback_len: usize) -> usize {
+    if scrollback_len == 0 || track.h == 0 {
+        return 0;
+    }
+    let rel = py.saturating_sub(track.y).min(track.h);
+    let from_top = ((scrollback_len as u64 * rel as u64) / track.h as u64) as usize;
+    scrollback_len.saturating_sub(from_top)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3043,6 +3143,39 @@ fn render_settings_panel(
         max_x,
     );
     let (r_agy, r_claude, r_codex) = layout.settings_plugin_rects();
+    let ed_r = layout.settings_editor_rect();
+    if ed_r.w >= 60 {
+        let ed_label = cfg.editor.as_deref().unwrap_or("Folder");
+        canvas.fill_rect(
+            ed_r,
+            if ui.hovered == HitTarget::SettingsEditorCycle {
+                theme.bg_sidebar_active
+            } else {
+                theme.bg_input
+            },
+        );
+        canvas.stroke_rect(
+            ed_r,
+            if cfg.editor.is_some() {
+                user.accent
+            } else {
+                theme.border
+            },
+        );
+        font.draw_text(
+            canvas,
+            (ed_r.x + 8) as i32,
+            (ed_r.y + 7) as i32,
+            FONT_SIZE_SMALL,
+            if cfg.editor.is_some() {
+                user.accent
+            } else {
+                theme.fg_primary
+            },
+            &format!("Editor: {ed_label}"),
+            (ed_r.x + ed_r.w - 4) as i32,
+        );
+    }
     let plugin_boxes = [
         (r_agy, cfg.plugin_agy, "Antigravity (agy)", HitTarget::SettingsPluginAgy),
         (r_claude, cfg.plugin_claude, "Claude Code", HitTarget::SettingsPluginClaude),
@@ -4384,5 +4517,26 @@ mod tests {
                 assert_eq!(painted, inside, "mismatch at ({x}, {y})");
             }
         }
+    }
+
+    #[test]
+    fn scrollbar_geometry_and_click_mapping_cover_top_mid_and_bottom() {
+        let vp = Rect::new(200, 40, 600, 400);
+        assert!(terminal_scrollbar_rects(vp, 0, 20, 0).is_none());
+
+        let (track, thumb_bottom) = terminal_scrollbar_rects(vp, 100, 20, 0).unwrap();
+        let (_, thumb_top) = terminal_scrollbar_rects(vp, 100, 20, 100).unwrap();
+        let (_, thumb_mid) = terminal_scrollbar_rects(vp, 100, 20, 50).unwrap();
+        assert_eq!(thumb_top.y, track.y);
+        assert_eq!(thumb_bottom.y + thumb_bottom.h, track.y + track.h);
+        assert!(thumb_mid.y > thumb_top.y && thumb_mid.y < thumb_bottom.y);
+
+        assert_eq!(scrollbar_y_to_offset(track, track.y, 100), 100);
+        assert_eq!(scrollbar_y_to_offset(track, track.y + track.h, 100), 0);
+        assert_eq!(scrollbar_y_to_offset(track, track.y + track.h / 2, 100), 50);
+
+        let pill = scroll_to_bottom_pill_rect(vp);
+        assert!(vp.contains(pill.x, pill.y));
+        assert!(pill.x + pill.w < track.x);
     }
 }
