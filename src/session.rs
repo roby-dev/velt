@@ -200,6 +200,8 @@ impl Session {
     /// Drains all pending PTY bytes into the terminal grid. Returns `true` if anything changed.
     pub fn poll_output(&mut self) -> bool {
         let was_alt = self.grid.is_alt_screen();
+        let prev_scroll_base = self.grid.total_scrollback_pushed();
+        let mut screen_cleared = false;
         let mut changed = false;
         loop {
             match self.rx.try_recv() {
@@ -214,6 +216,7 @@ impl Session {
                     if self.grid.take_screen_cleared() {
                         // `cls` / `clear` wiped every line the blocks were anchored to
                         self.blocks.clear();
+                        screen_cleared = true;
                     }
                     changed = true;
                 }
@@ -226,6 +229,16 @@ impl Session {
                     break;
                 }
             }
+        }
+        if changed {
+            self.scroll_offset = adjust_scroll_offset(
+                self.scroll_offset,
+                prev_scroll_base,
+                self.grid.total_scrollback_pushed(),
+                self.grid.scrollback_len(),
+                self.grid.is_alt_screen(),
+                screen_cleared,
+            );
         }
         // When a TUI/agent exits alternate screen back to the normal shell, restore Velt Input automatically.
         if was_alt && !self.grid.is_alt_screen() {
@@ -998,4 +1011,36 @@ mod tests {
         assert_eq!(format_duration_compact(Duration::from_millis(1450)), "1.4s");
         assert_eq!(format_duration_compact(Duration::from_secs(125)), "2m 05s");
     }
+
+    #[test]
+    fn adjust_scroll_offset_anchors_view_when_scrolled_up_and_stays_live_at_bottom() {
+        // At live bottom (offset == 0): stays pinned to bottom as new lines arrive.
+        assert_eq!(adjust_scroll_offset(0, 10, 15, 15, false, false), 0);
+
+        // Scrolled up (offset == 8): 5 new lines arrive -> offset advances to 13 so same text stays on screen.
+        assert_eq!(adjust_scroll_offset(8, 10, 15, 20, false, false), 13);
+
+        // Clamped to scrollback_len when evicted past the top of history.
+        assert_eq!(adjust_scroll_offset(18, 100, 105, 20, false, false), 20);
+
+        // Alt-screen or screen clear resets offset to 0.
+        assert_eq!(adjust_scroll_offset(8, 10, 15, 20, true, false), 0);
+        assert_eq!(adjust_scroll_offset(8, 10, 15, 20, false, true), 0);
+    }
+}
+
+/// Keeps a scrolled-up viewport anchored on the same lines when new PTY output scrolls in.
+fn adjust_scroll_offset(
+    scroll_offset: usize,
+    prev_scroll_base: usize,
+    new_scroll_base: usize,
+    scrollback_len: usize,
+    in_alt_screen: bool,
+    screen_cleared: bool,
+) -> usize {
+    if in_alt_screen || screen_cleared || scroll_offset == 0 {
+        return 0;
+    }
+    let added = new_scroll_base.saturating_sub(prev_scroll_base);
+    scroll_offset.saturating_add(added).min(scrollback_len)
 }

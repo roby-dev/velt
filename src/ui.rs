@@ -2553,7 +2553,11 @@ fn render_session_pane(
         }
     }
 
-    if is_focused && sess.scroll_offset == 0 && sess.effective_passthrough() {
+    if is_focused
+        && sess.scroll_offset == 0
+        && sess.effective_passthrough()
+        && sess.grid.cursor_visible()
+    {
         let cx = start_x + (cur_c as i32) * (cw as i32);
         let cy = start_y + (cur_r as i32) * (ch as i32);
         if cx >= 0 && cy >= 0 && (cx as u32) + cw <= vp.x + vp.w {

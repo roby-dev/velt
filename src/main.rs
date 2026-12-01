@@ -2748,9 +2748,12 @@ impl App {
                 }
                 Key::Named(NamedKey::Escape) => sess.write_bytes(&[0x1b]),
                 Key::Named(named) => {
-                    if let Some(seq) =
-                        encode_passthrough_nav_key(*named, alt && !ctrl, ctrl && !alt)
-                    {
+                    if let Some(seq) = encode_passthrough_nav_key_with_mode(
+                        *named,
+                        alt && !ctrl,
+                        ctrl && !alt,
+                        sess.grid.app_cursor_keys(),
+                    ) {
                         sess.write_bytes(seq);
                     } else if let Some(text) = &event.text {
                         sess.write_bytes(text.as_bytes());
@@ -3193,7 +3196,10 @@ impl ApplicationHandler<()> for App {
                         WheelForwardMode::AltScreenArrows => {
                             // Alternate scroll mode for classic alt-screen pagers (less, man)
                             let ticks = lines.unsigned_abs().clamp(1, 5);
-                            let seq: &[u8] = if lines > 0 { b"\x1b[A" } else { b"\x1b[B" };
+                            let seq = alt_screen_scroll_arrow_seq(
+                                lines > 0,
+                                sess.grid.app_cursor_keys(),
+                            );
                             for _ in 0..ticks {
                                 sess.write_bytes(seq);
                             }
@@ -3400,14 +3406,37 @@ fn encode_passthrough_alt_char(ch: char, shift: bool, kitty_keyboard: bool) -> V
     }
 }
 
+/// Returns the Up/Down escape sequence for alt-screen wheel scroll, respecting DECCKM (`?1h`).
+fn alt_screen_scroll_arrow_seq(up: bool, app_cursor_keys: bool) -> &'static [u8] {
+    match (up, app_cursor_keys) {
+        (true, true) => b"\x1bOA",
+        (false, true) => b"\x1bOB",
+        (true, false) => b"\x1b[A",
+        (false, false) => b"\x1b[B",
+    }
+}
+
 /// Encodes navigation/editing named keys with optional `Alt` or `Ctrl` modifiers for PTY input.
+#[cfg_attr(not(test), allow(dead_code))]
 fn encode_passthrough_nav_key(key: NamedKey, alt: bool, ctrl: bool) -> Option<&'static [u8]> {
+    encode_passthrough_nav_key_with_mode(key, alt, ctrl, false)
+}
+
+/// Encodes navigation/editing named keys for PTY input, respecting DECCKM (`?1h`) when unmodified.
+fn encode_passthrough_nav_key_with_mode(
+    key: NamedKey,
+    alt: bool,
+    ctrl: bool,
+    app_cursor_keys: bool,
+) -> Option<&'static [u8]> {
     match key {
         NamedKey::Backspace => Some(if alt { b"\x1b\x7f" } else { b"\x7f" }),
         NamedKey::ArrowUp => Some(if alt {
             b"\x1b[1;3A"
         } else if ctrl {
             b"\x1b[1;5A"
+        } else if app_cursor_keys {
+            b"\x1bOA"
         } else {
             b"\x1b[A"
         }),
@@ -3415,6 +3444,8 @@ fn encode_passthrough_nav_key(key: NamedKey, alt: bool, ctrl: bool) -> Option<&'
             b"\x1b[1;3B"
         } else if ctrl {
             b"\x1b[1;5B"
+        } else if app_cursor_keys {
+            b"\x1bOB"
         } else {
             b"\x1b[B"
         }),
@@ -3422,6 +3453,8 @@ fn encode_passthrough_nav_key(key: NamedKey, alt: bool, ctrl: bool) -> Option<&'
             b"\x1b[1;3C"
         } else if ctrl {
             b"\x1b[1;5C"
+        } else if app_cursor_keys {
+            b"\x1bOC"
         } else {
             b"\x1b[C"
         }),
@@ -3429,11 +3462,25 @@ fn encode_passthrough_nav_key(key: NamedKey, alt: bool, ctrl: bool) -> Option<&'
             b"\x1b[1;3D"
         } else if ctrl {
             b"\x1b[1;5D"
+        } else if app_cursor_keys {
+            b"\x1bOD"
         } else {
             b"\x1b[D"
         }),
-        NamedKey::Home => Some(if ctrl { b"\x1b[1;5H" } else { b"\x1b[H" }),
-        NamedKey::End => Some(if ctrl { b"\x1b[1;5F" } else { b"\x1b[F" }),
+        NamedKey::Home => Some(if ctrl {
+            b"\x1b[1;5H"
+        } else if app_cursor_keys {
+            b"\x1bOH"
+        } else {
+            b"\x1b[H"
+        }),
+        NamedKey::End => Some(if ctrl {
+            b"\x1b[1;5F"
+        } else if app_cursor_keys {
+            b"\x1bOF"
+        } else {
+            b"\x1b[F"
+        }),
         NamedKey::PageUp => Some(b"\x1b[5~"),
         NamedKey::PageDown => Some(b"\x1b[6~"),
         NamedKey::Delete => Some(if alt {
@@ -3882,6 +3929,36 @@ mod tests {
         assert_eq!(
             line_acc.push(MouseScrollDelta::LineDelta(0.0, 0.2), TouchPhase::Moved, 1.0, 18),
             1
+        );
+    }
+
+    #[test]
+    fn decckm_switches_alt_screen_scroll_and_nav_keys_to_ss3() {
+        assert_eq!(alt_screen_scroll_arrow_seq(true, false), b"\x1b[A");
+        assert_eq!(alt_screen_scroll_arrow_seq(false, false), b"\x1b[B");
+        assert_eq!(alt_screen_scroll_arrow_seq(true, true), b"\x1bOA");
+        assert_eq!(alt_screen_scroll_arrow_seq(false, true), b"\x1bOB");
+
+        assert_eq!(
+            encode_passthrough_nav_key_with_mode(NamedKey::ArrowUp, false, false, true),
+            Some(b"\x1bOA".as_slice())
+        );
+        assert_eq!(
+            encode_passthrough_nav_key_with_mode(NamedKey::ArrowDown, false, false, true),
+            Some(b"\x1bOB".as_slice())
+        );
+        assert_eq!(
+            encode_passthrough_nav_key_with_mode(NamedKey::Home, false, false, true),
+            Some(b"\x1bOH".as_slice())
+        );
+        assert_eq!(
+            encode_passthrough_nav_key_with_mode(NamedKey::End, false, false, true),
+            Some(b"\x1bOF".as_slice())
+        );
+        // Modified arrows keep CSI 1;mod form even when DECCKM is active.
+        assert_eq!(
+            encode_passthrough_nav_key_with_mode(NamedKey::ArrowLeft, true, false, true),
+            Some(b"\x1b[1;3D".as_slice())
         );
     }
 }
