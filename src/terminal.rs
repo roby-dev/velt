@@ -69,6 +69,7 @@ pub struct TerminalGrid {
     scroll_top: usize,
     scroll_bottom: usize,
     last_printed_char: char,
+    pending_zwj: bool,
     saved_main_cells: Option<Vec<Vec<Cell>>>,
     parser: Parser,
 }
@@ -120,6 +121,7 @@ impl TerminalGrid {
             scroll_top: 0,
             scroll_bottom: rows - 1,
             last_printed_char: ' ',
+            pending_zwj: false,
             saved_main_cells: None,
             parser: Parser::new(),
         }
@@ -568,6 +570,7 @@ impl TerminalGrid {
     }
 
     fn newline(&mut self) {
+        self.cursor_col = self.cursor_col.min(self.cols - 1);
         let bottom = self.scroll_bottom.min(self.rows - 1);
         if self.cursor_row == bottom {
             self.scroll_region_up(1);
@@ -725,6 +728,7 @@ fn char_display_width(c: char) -> usize {
             | 0xFE00..=0xFE0F
             | 0xFE20..=0xFE2F
             | 0xFEFF
+            | 0x1F3FB..=0x1F3FF
             | 0xE0100..=0xE01EF
     ) {
         return 0;
@@ -735,7 +739,6 @@ fn char_display_width(c: char) -> usize {
             | 0x231A..=0x231B
             | 0x2329..=0x232A
             | 0x23E9..=0x23F3
-            | 0x23F8..=0x23FA
             | 0x25FD..=0x25FE
             | 0x2614..=0x2615
             | 0x2648..=0x2653
@@ -781,10 +784,92 @@ fn char_display_width(c: char) -> usize {
     1
 }
 
+fn is_vs16_widenable(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x00A9
+            | 0x00AE
+            | 0x203C
+            | 0x2049
+            | 0x2122
+            | 0x2139
+            | 0x2194..=0x21AA
+            | 0x2300..=0x23FF
+            | 0x24C2
+            | 0x25AA..=0x25AB
+            | 0x25B6
+            | 0x25C0
+            | 0x25FB..=0x25FE
+            | 0x2600..=0x27BF
+            | 0x2934..=0x2935
+            | 0x2B05..=0x2B07
+            | 0x3030
+            | 0x303D
+            | 0x3297
+            | 0x3299
+    )
+}
+
+fn clear_wide_boundaries(row: &mut [Cell], start: usize, end: usize, blank: Cell) {
+    if start < row.len() && row[start].ch == '\0' && start > 0 {
+        row[start - 1] = blank;
+    }
+    if end < row.len() && row[end].ch == '\0' {
+        row[end] = blank;
+    }
+}
+
 impl Perform for TerminalGrid {
     fn print(&mut self, c: char) {
+        if c == '\u{200D}' {
+            self.pending_zwj = true;
+            return;
+        }
+        if c == '\u{FE0F}' {
+            self.pending_zwj = false;
+            if self.cursor_col > 0 {
+                let prev_col = self.cursor_col - 1;
+                let can_widen = self
+                    .cells
+                    .get(self.cursor_row)
+                    .and_then(|row| row.get(prev_col))
+                    .is_some_and(|cell| {
+                        cell.ch != '\0'
+                            && char_display_width(cell.ch) == 1
+                            && is_vs16_widenable(cell.ch)
+                    });
+                if can_widen {
+                    let blank = Cell::blank(self.default_fg, self.default_bg);
+                    if self.cursor_col < self.cols {
+                        if let Some(row) = self.cells.get_mut(self.cursor_row) {
+                            let base = row[prev_col];
+                            if self.cursor_col + 1 < row.len() && row[self.cursor_col + 1].ch == '\0' {
+                                row[self.cursor_col + 1] = blank;
+                            }
+                            row[self.cursor_col] = Cell { ch: '\0', ..base };
+                        }
+                        self.cursor_col += 1;
+                    } else if self.cols >= 2 {
+                        let base = self.cells[self.cursor_row][prev_col];
+                        self.cells[self.cursor_row][prev_col] = blank;
+                        self.cursor_col = 0;
+                        self.newline();
+                        if let Some(row) = self.cells.get_mut(self.cursor_row) {
+                            row[0] = base;
+                            row[1] = Cell { ch: '\0', ..base };
+                        }
+                        self.cursor_col = 2;
+                    }
+                }
+            }
+            return;
+        }
         let width = char_display_width(c);
         if width == 0 {
+            return;
+        }
+        if self.pending_zwj {
+            self.pending_zwj = false;
             return;
         }
         self.last_printed_char = c;
@@ -842,6 +927,7 @@ impl Perform for TerminalGrid {
     }
 
     fn esc_dispatch(&mut self, _intermediates: &[u8], _ignore: bool, byte: u8) {
+        self.pending_zwj = false;
         match byte {
             b'7' => self.saved_cursor = (self.cursor_row, self.cursor_col),
             b'8' => {
@@ -890,6 +976,7 @@ impl Perform for TerminalGrid {
     }
 
     fn execute(&mut self, byte: u8) {
+        self.pending_zwj = false;
         match byte {
             b'\r' => self.cursor_col = 0,
             b'\n' | 0x0b | 0x0c => self.newline(),
@@ -906,6 +993,7 @@ impl Perform for TerminalGrid {
     }
 
     fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], _ignore: bool, action: char) {
+        self.pending_zwj = false;
         let param = |idx: usize, default: usize| -> usize {
             params
                 .iter()
@@ -1033,8 +1121,14 @@ impl Perform for TerminalGrid {
                     self.pending_responses.push(resp.into_bytes());
                 }
             }
-            'A' => self.cursor_row = self.cursor_row.saturating_sub(param(0, 1)),
-            'B' => self.cursor_row = (self.cursor_row + param(0, 1)).min(self.rows - 1),
+            'A' => {
+                self.cursor_col = self.cursor_col.min(self.cols - 1);
+                self.cursor_row = self.cursor_row.saturating_sub(param(0, 1));
+            }
+            'B' => {
+                self.cursor_col = self.cursor_col.min(self.cols - 1);
+                self.cursor_row = (self.cursor_row + param(0, 1)).min(self.rows - 1);
+            }
             'C' => self.cursor_col = (self.cursor_col + param(0, 1)).min(self.cols - 1),
             'D' => {
                 self.cursor_col = self
@@ -1055,6 +1149,7 @@ impl Perform for TerminalGrid {
             'G' | '`' => self.cursor_col = param(0, 1).saturating_sub(1).min(self.cols - 1),
             'd' => {
                 // VPA — Vertical Position Absolute
+                self.cursor_col = self.cursor_col.min(self.cols - 1);
                 self.cursor_row = param(0, 1).saturating_sub(1).min(self.rows - 1);
             }
             'H' | 'f' => {
@@ -1070,6 +1165,7 @@ impl Perform for TerminalGrid {
                 if let Some(row) = self.cells.get_mut(self.cursor_row) {
                     let col = self.cursor_col.min(self.cols - 1);
                     let end = (col + count).min(self.cols);
+                    clear_wide_boundaries(row, col, end, blank);
                     for c in col..end {
                         row[c] = blank;
                     }
@@ -1083,6 +1179,7 @@ impl Perform for TerminalGrid {
                     let col = self.cursor_col.min(self.cols - 1);
                     let del = count.min(self.cols.saturating_sub(col));
                     if del > 0 {
+                        clear_wide_boundaries(row, col, col + del, blank);
                         row.drain(col..col + del);
                         row.resize(self.cols, blank);
                     }
@@ -1095,9 +1192,20 @@ impl Perform for TerminalGrid {
                 if let Some(row) = self.cells.get_mut(self.cursor_row) {
                     let col = self.cursor_col.min(self.cols - 1);
                     let ins = count.min(self.cols.saturating_sub(col));
-                    for _ in 0..ins {
-                        row.pop();
-                        row.insert(col, blank);
+                    if ins > 0 {
+                        if row[col].ch == '\0' && col > 0 {
+                            row[col - 1] = blank;
+                            row[col] = blank;
+                        }
+                        for _ in 0..ins {
+                            row.pop();
+                            row.insert(col, blank);
+                        }
+                        if let Some(last) = row.last_mut() {
+                            if last.ch != '\0' && char_display_width(last.ch) == 2 {
+                                *last = blank;
+                            }
+                        }
                     }
                 }
             }
@@ -1159,6 +1267,7 @@ impl Perform for TerminalGrid {
                     0 => {
                         let col = self.cursor_col.min(self.cols - 1);
                         if let Some(row) = self.cells.get_mut(self.cursor_row) {
+                            clear_wide_boundaries(row, col, self.cols, blank);
                             for c in col..self.cols {
                                 row[c] = blank;
                             }
@@ -1172,7 +1281,9 @@ impl Perform for TerminalGrid {
                             self.cells[r].fill(blank);
                         }
                         if let Some(row) = self.cells.get_mut(self.cursor_row) {
-                            for c in 0..=self.cursor_col.min(self.cols - 1) {
+                            let end = self.cursor_col.min(self.cols - 1) + 1;
+                            clear_wide_boundaries(row, 0, end, blank);
+                            for c in 0..end {
                                 row[c] = blank;
                             }
                         }
@@ -1198,12 +1309,15 @@ impl Perform for TerminalGrid {
                     match raw_param(0) {
                         0 => {
                             let col = self.cursor_col.min(self.cols - 1);
+                            clear_wide_boundaries(row, col, self.cols, blank);
                             for c in col..self.cols {
                                 row[c] = blank;
                             }
                         }
                         1 => {
-                            for c in 0..=self.cursor_col.min(self.cols - 1) {
+                            let end = self.cursor_col.min(self.cols - 1) + 1;
+                            clear_wide_boundaries(row, 0, end, blank);
+                            for c in 0..end {
                                 row[c] = blank;
                             }
                         }
@@ -2064,5 +2178,107 @@ mod tests {
             ]
         );
         assert!(grid.last_clean_lines(0).is_empty());
+    }
+
+    #[test]
+    fn claude_code_record_bullet_and_emoji_widths_match_ink() {
+        let fg = Rgb::new(220, 220, 220);
+        let bg = Rgb::new(10, 10, 10);
+
+        // U+23FA (⏺) has display width 1 in Unicode / Ink string-width, so 19 chars fit on 19 cols.
+        let mut grid = TerminalGrid::new(19, 3, fg, bg);
+        grid.feed("⏺ Read(src/main.rs)".as_bytes());
+        assert_eq!(grid.cursor_row, 0);
+        assert_eq!(grid.extract_selection((0, 0), (0, 18), 0), "⏺ Read(src/main.rs)");
+        assert_eq!(grid.extract_selection((1, 0), (1, 18), 0), "");
+
+        // Skin-tone modifier (U+1F3FD) must have width 0, not 2.
+        let mut g_skin = TerminalGrid::new(10, 2, fg, bg);
+        g_skin.feed("👍🏽!".as_bytes());
+        let row = g_skin.visible_row(0, 0).unwrap();
+        assert_eq!(row[0].ch, '👍');
+        assert_eq!(row[1].ch, '\0');
+        assert_eq!(row[2].ch, '!');
+
+        // Text emoji + VS16 (U+FE0F) widens to 2 cells to match Ink string-width.
+        let mut g_vs16 = TerminalGrid::new(10, 2, fg, bg);
+        g_vs16.feed("⚠️!".as_bytes());
+        let row = g_vs16.visible_row(0, 0).unwrap();
+        assert_eq!(row[0].ch, '⚠');
+        assert_eq!(row[1].ch, '\0');
+        assert_eq!(row[2].ch, '!');
+
+        // ZWJ emoji sequence stays width 2 instead of advancing by 4.
+        let mut g_zwj = TerminalGrid::new(10, 2, fg, bg);
+        g_zwj.feed("👨‍💻!".as_bytes());
+        let row = g_zwj.visible_row(0, 0).unwrap();
+        assert_eq!(row[0].ch, '👨');
+        assert_eq!(row[1].ch, '\0');
+        assert_eq!(row[2].ch, '!');
+    }
+
+    #[test]
+    fn pending_wrap_is_cancelled_by_newline_and_vertical_cursor_moves() {
+        let fg = Rgb::new(220, 220, 220);
+        let bg = Rgb::new(10, 10, 10);
+
+        // LF from pending-wrap must not trigger a second wrap on the next char.
+        let mut g_lf = TerminalGrid::new(4, 3, fg, bg);
+        g_lf.feed(b"abcd\nX");
+        assert_eq!(g_lf.cursor_row, 1);
+        assert_eq!(g_lf.visible_row(1, 0).unwrap()[3].ch, 'X');
+        assert_eq!(g_lf.visible_row(2, 0).unwrap()[0].ch, ' ');
+
+        // CUD (CSI B) from pending-wrap cancels pending-wrap.
+        let mut g_cud = TerminalGrid::new(4, 3, fg, bg);
+        g_cud.feed(b"abcd\x1b[1BX");
+        assert_eq!(g_cud.cursor_row, 1);
+        assert_eq!(g_cud.visible_row(1, 0).unwrap()[3].ch, 'X');
+
+        // CUU (CSI A) from pending-wrap cancels pending-wrap.
+        let mut g_cuu = TerminalGrid::new(4, 3, fg, bg);
+        g_cuu.feed(b"abcd\r\nefgh\x1b[1AX");
+        assert_eq!(g_cuu.cursor_row, 0);
+        assert_eq!(g_cuu.visible_row(0, 0).unwrap()[3].ch, 'X');
+
+        // VPA (CSI d) from pending-wrap cancels pending-wrap.
+        let mut g_vpa = TerminalGrid::new(4, 3, fg, bg);
+        g_vpa.feed(b"abcd\x1b[2dX");
+        assert_eq!(g_vpa.cursor_row, 1);
+        assert_eq!(g_vpa.visible_row(1, 0).unwrap()[3].ch, 'X');
+    }
+
+    #[test]
+    fn erase_and_edit_csi_clean_up_split_wide_char_partners() {
+        let fg = Rgb::new(220, 220, 220);
+        let bg = Rgb::new(10, 10, 10);
+
+        // ECH (CSI 1 X) on the continuation half of a wide char clears its leading half.
+        let mut g_ech = TerminalGrid::new(6, 2, fg, bg);
+        g_ech.feed("A✨B".as_bytes());
+        g_ech.feed(b"\x1b[1;3H\x1b[1X");
+        let row = g_ech.visible_row(0, 0).unwrap();
+        assert_eq!(row[0].ch, 'A');
+        assert_eq!(row[1].ch, ' ');
+        assert_eq!(row[2].ch, ' ');
+        assert_eq!(row[3].ch, 'B');
+
+        // EL (CSI 0 K) starting on the continuation half clears the leading half too.
+        let mut g_el = TerminalGrid::new(6, 2, fg, bg);
+        g_el.feed("A✨B".as_bytes());
+        g_el.feed(b"\x1b[1;3H\x1b[0K");
+        let row = g_el.visible_row(0, 0).unwrap();
+        assert_eq!(row[0].ch, 'A');
+        assert_eq!(row[1].ch, ' ');
+        assert_eq!(row[2].ch, ' ');
+
+        // DCH (CSI 1 P) deleting the leading half clears the orphaned continuation cell.
+        let mut g_dch = TerminalGrid::new(6, 2, fg, bg);
+        g_dch.feed("A✨B".as_bytes());
+        g_dch.feed(b"\x1b[1;2H\x1b[1P");
+        let row = g_dch.visible_row(0, 0).unwrap();
+        assert_eq!(row[0].ch, 'A');
+        assert_eq!(row[1].ch, ' ');
+        assert_eq!(row[2].ch, 'B');
     }
 }

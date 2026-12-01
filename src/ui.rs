@@ -1025,6 +1025,20 @@ impl FontRenderer {
         color: Rgb,
         max_x: i32,
     ) {
+        self.draw_cell_char_span(canvas, cell_x, cell_y, 1, ch, color, max_x);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_cell_char_span(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        cell_x: i32,
+        cell_y: i32,
+        span_cols: u32,
+        ch: char,
+        color: Rgb,
+        max_x: i32,
+    ) {
         if ch == ' ' || ch == '\0' {
             return;
         }
@@ -1033,6 +1047,9 @@ impl FontRenderer {
         let phys_max_x = ((max_x as f32) * s).round() as i32;
         let phys_x = ((cell_x as f32) * s).round() as i32;
         let phys_y = ((cell_y as f32) * s).round() as i32;
+        let cell_clip_max_x = (((cell_x as f32) + (self.cell_w * span_cols.max(1)) as f32) * s)
+            .round() as i32;
+        let cell_clip_max_y = (((cell_y as f32) + self.cell_h as f32) * s).round() as i32;
         let ascent = self
             .font
             .horizontal_line_metrics(phys_px)
@@ -1045,7 +1062,18 @@ impl FontRenderer {
         }
         let gx = phys_x + metrics.xmin;
         let gy = baseline_y - metrics.height as i32 - metrics.ymin;
-        canvas.blit_alpha(gx, gy, metrics.width, metrics.height, bitmap, color, phys_max_x);
+        canvas.blit_alpha_clipped(
+            gx,
+            gy,
+            metrics.width,
+            metrics.height,
+            bitmap,
+            color,
+            phys_x,
+            phys_y,
+            cell_clip_max_x.min(phys_max_x),
+            cell_clip_max_y,
+        );
     }
 }
 
@@ -1124,18 +1152,51 @@ impl<'a> Canvas<'a> {
         color: Rgb,
         clip_max_x: i32,
     ) {
+        self.blit_alpha_clipped(
+            x,
+            y,
+            w,
+            h,
+            alpha_map,
+            color,
+            0,
+            0,
+            clip_max_x,
+            self.height as i32,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_alpha_clipped(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: usize,
+        h: usize,
+        alpha_map: &[u8],
+        color: Rgb,
+        clip_min_x: i32,
+        clip_min_y: i32,
+        clip_max_x: i32,
+        clip_max_y: i32,
+    ) {
+        let min_x = clip_min_x.max(0);
+        let min_y = clip_min_y.max(0);
         let max_x = clip_max_x.min(self.width as i32);
-        let max_y = self.height as i32;
+        let max_y = clip_max_y.min(self.height as i32);
+        if min_x >= max_x || min_y >= max_y {
+            return;
+        }
         for row in 0..h {
             let py = y + row as i32;
-            if py < 0 || py >= max_y {
+            if py < min_y || py >= max_y {
                 continue;
             }
             let dst_row = (py as u32 * self.width) as usize;
             let src_row = row * w;
             for col in 0..w {
                 let px = x + col as i32;
-                if px < 0 || px >= max_x {
+                if px < min_x || px >= max_x {
                     continue;
                 }
                 let Some(&a) = alpha_map.get(src_row + col) else {
@@ -2392,7 +2453,12 @@ fn render_session_pane(
                 }
                 let base_fg = if cell.dim { fg.lerp(bg, 115) } else { fg };
                 let draw_fg = if is_hovered_path { user.accent } else { base_fg };
-                font.draw_cell_char(canvas, cx, cy, cell.ch, draw_fg, max_x);
+                let span_cols = if cells.get(col_idx + 1).is_some_and(|c| c.ch == '\0') {
+                    2
+                } else {
+                    1
+                };
+                font.draw_cell_char_span(canvas, cx, cy, span_cols, cell.ch, draw_fg, max_x);
                 if cell.underline || is_hovered_path {
                     canvas.fill_rect(
                         Rect::new(cx as u32, (cy as u32) + ch.saturating_sub(2), cw, 1),
@@ -4298,5 +4364,21 @@ mod tests {
         let clamped = Layout::compute_with_sizes(1000, 700, true, 900, true, Some(20));
         assert_eq!(clamped.sidebar.w, 500);
         assert_eq!(clamped.acp_panel.unwrap().w, 220);
+    }
+
+    #[test]
+    fn blit_alpha_clipped_prevents_bleed_outside_cell_bounds() {
+        let mut pixels = vec![0u32; 10 * 10];
+        let mut canvas = Canvas::new(&mut pixels, 10, 10);
+        let alpha = vec![255u8; 6 * 6];
+        // Glyph spans (1..7, 1..7), but cell clip restricts it to (2..5, 2..5).
+        canvas.blit_alpha_clipped(1, 1, 6, 6, &alpha, Rgb::new(255, 255, 255), 2, 2, 5, 5);
+        for y in 0..10 {
+            for x in 0..10 {
+                let painted = pixels[y * 10 + x] != 0;
+                let inside = (2..5).contains(&x) && (2..5).contains(&y);
+                assert_eq!(painted, inside, "mismatch at ({x}, {y})");
+            }
+        }
     }
 }

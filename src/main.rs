@@ -39,7 +39,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{
+    ElementState, KeyEvent, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent,
+};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Icon, Window, WindowId};
@@ -89,6 +91,56 @@ struct App {
     modifiers: ModifiersState,
     cursor_pos: (u32, u32),
     last_session_click: Option<(usize, Instant)>,
+    wheel_scroll: WheelScrollAccumulator,
+    sync_output_since: Option<Instant>,
+}
+
+#[derive(Default)]
+struct WheelScrollAccumulator {
+    accum_lines: f64,
+}
+
+impl WheelScrollAccumulator {
+    fn push(
+        &mut self,
+        delta: MouseScrollDelta,
+        phase: TouchPhase,
+        scale_factor: f64,
+        cell_h: u32,
+    ) -> i32 {
+        if matches!(phase, TouchPhase::Started) {
+            self.accum_lines = 0.0;
+        }
+        let delta_lines = match delta {
+            MouseScrollDelta::LineDelta(_, y) => (y as f64) * 3.0,
+            MouseScrollDelta::PixelDelta(pos) => {
+                let logical_y = pos.y / scale_factor.max(1.0);
+                let row_px = cell_h.max(12) as f64;
+                logical_y / row_px
+            }
+        };
+        if delta_lines != 0.0
+            && self.accum_lines != 0.0
+            && delta_lines.signum() != self.accum_lines.signum()
+        {
+            self.accum_lines = 0.0;
+        }
+        self.accum_lines += delta_lines;
+        const EPS: f64 = 1e-9;
+        let whole = if self.accum_lines.abs() + EPS >= 1.0 {
+            (self.accum_lines + self.accum_lines.signum() * EPS).trunc() as i32
+        } else {
+            0
+        };
+        self.accum_lines -= whole as f64;
+        if self.accum_lines.abs() < EPS {
+            self.accum_lines = 0.0;
+        }
+        if matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+            self.accum_lines = 0.0;
+        }
+        whole
+    }
 }
 
 impl App {
@@ -167,6 +219,8 @@ impl App {
             modifiers: ModifiersState::empty(),
             cursor_pos: (0, 0),
             last_session_click: None,
+            wheel_scroll: WheelScrollAccumulator::default(),
+            sync_output_since: None,
         };
         app.refresh_plugins_async();
         app.check_updates_async(false);
@@ -2865,6 +2919,18 @@ impl App {
         self.poll_plugin_usage();
         self.poll_ports();
         self.poll_updates();
+        let in_sync = self
+            .sessions
+            .active()
+            .is_some_and(|s| s.grid.is_sync_output());
+        if in_sync {
+            let started = *self.sync_output_since.get_or_insert_with(Instant::now);
+            if started.elapsed() < Duration::from_millis(150) {
+                return;
+            }
+        } else {
+            self.sync_output_since = None;
+        }
         let (suggestions, ghost_suffix) = self.current_suggestions();
         if !suggestions.is_empty() && self.ui.suggestion_selected >= suggestions.len() {
             self.ui.suggestion_selected = 0;
@@ -3061,12 +3127,13 @@ impl ApplicationHandler<()> for App {
                 button: MouseButton::Left,
                 ..
             } => self.handle_mouse_up(),
-            WindowEvent::MouseWheel { delta, .. } => {
-                let s = self.scale_factor.max(1.0);
-                let lines: i32 = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => (y * 3.0).round() as i32,
-                    MouseScrollDelta::PixelDelta(pos) => ((pos.y / s) / 16.0).round() as i32,
-                };
+            WindowEvent::MouseWheel { delta, phase, .. } => {
+                let lines = self.wheel_scroll.push(
+                    delta,
+                    phase,
+                    self.scale_factor,
+                    self.font.cell_h,
+                );
                 if lines == 0 {
                     return;
                 }
@@ -3736,6 +3803,85 @@ mod tests {
         assert_eq!(
             resolve_wheel_forward_mode(false, false, true, true),
             WheelForwardMode::SgrMouse
+        );
+    }
+
+    #[test]
+    fn wheel_scroll_accumulator_handles_macos_trackpad_pixel_deltas() {
+        use winit::dpi::PhysicalPosition;
+
+        let mut acc = WheelScrollAccumulator::default();
+        // 2x Retina trackpad emitting small 6px physical deltas (3pt logical each) with 18pt rows:
+        // 6 events = 18pt logical = 1 full line (previously all 6 rounded to 0 and were dropped).
+        let mut total = 0;
+        for i in 0..6 {
+            let phase = if i == 0 {
+                TouchPhase::Started
+            } else {
+                TouchPhase::Moved
+            };
+            total += acc.push(
+                MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 6.0)),
+                phase,
+                2.0,
+                18,
+            );
+        }
+        assert_eq!(total, 1);
+
+        // Direction reversal clears stale residual fraction instead of fighting the new direction.
+        assert_eq!(
+            acc.push(
+                MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 24.0)),
+                TouchPhase::Moved,
+                2.0,
+                18,
+            ),
+            0
+        );
+        assert_eq!(
+            acc.push(
+                MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -36.0)),
+                TouchPhase::Moved,
+                2.0,
+                18,
+            ),
+            -1
+        );
+
+        // Ended phase clears residual so the next gesture starts fresh.
+        assert_eq!(
+            acc.push(
+                MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 24.0)),
+                TouchPhase::Ended,
+                2.0,
+                18,
+            ),
+            0
+        );
+        assert_eq!(
+            acc.push(
+                MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 24.0)),
+                TouchPhase::Started,
+                2.0,
+                18,
+            ),
+            0
+        );
+
+        // Discrete LineDelta keeps 3-line steps and accumulates sub-line wheel ticks.
+        let mut line_acc = WheelScrollAccumulator::default();
+        assert_eq!(
+            line_acc.push(MouseScrollDelta::LineDelta(0.0, 1.0), TouchPhase::Moved, 1.0, 18),
+            3
+        );
+        assert_eq!(
+            line_acc.push(MouseScrollDelta::LineDelta(0.0, 0.2), TouchPhase::Moved, 1.0, 18),
+            0
+        );
+        assert_eq!(
+            line_acc.push(MouseScrollDelta::LineDelta(0.0, 0.2), TouchPhase::Moved, 1.0, 18),
+            1
         );
     }
 }
