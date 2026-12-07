@@ -176,6 +176,12 @@ impl TerminalGrid {
         self.mouse_tracking_modes != 0
     }
 
+    /// Whether button-drag motion should be reported. With no visible mouse request
+    /// (ConPTY may swallow it) motion is assumed to be wanted.
+    pub fn mouse_drag_enabled(&self) -> bool {
+        self.mouse_tracking_modes != 1 << 0
+    }
+
     pub fn sgr_mouse_enabled(&self) -> bool {
         self.sgr_mouse
     }

@@ -100,6 +100,7 @@ struct App {
     cursor_pos: (u32, u32),
     last_session_click: Option<(usize, Instant)>,
     last_term_click: Option<((usize, usize), Instant, u8)>,
+    mouse_grab: Option<MouseGrab>,
     wheel_scroll: WheelScrollAccumulator,
     sync_output_since: Option<Instant>,
     window_focused: bool,
@@ -233,6 +234,7 @@ impl App {
             cursor_pos: (0, 0),
             last_session_click: None,
             last_term_click: None,
+            mouse_grab: None,
             wheel_scroll: WheelScrollAccumulator::default(),
             sync_output_since: None,
             window_focused: true,
@@ -2181,6 +2183,13 @@ impl App {
                         self.sync_diff_cwd();
                     }
                 }
+                // Shift keeps the click in Velt for text selection and links
+                if !self.modifiers.shift_key() && self.begin_mouse_grab() {
+                    self.ui.clear_selection();
+                    self.last_term_click = None;
+                    self.request_redraw();
+                    return;
+                }
                 let active_vp = self.active_pane_rect();
                 if let (Some(sess), Some((row, col))) = (
                     self.sessions.active(),
@@ -2280,6 +2289,10 @@ impl App {
             self.request_redraw();
             return;
         }
+        if let Some(grab) = self.mouse_grab.take() {
+            self.send_mouse(&grab, MouseAction::Release);
+            return;
+        }
         if self.ui.acp_selecting {
             self.finish_acp_selection();
             return;
@@ -2317,6 +2330,65 @@ impl App {
             }
         }
         self.request_redraw();
+    }
+
+    fn pointer_cell_for(&self, grid: &TerminalGrid) -> (usize, usize) {
+        clamped_pointer_cell(
+            self.active_pane_rect(),
+            self.cursor_pos.0,
+            self.cursor_pos.1,
+            self.font.cell_w,
+            self.font.cell_h,
+            grid.cols(),
+            grid.rows(),
+        )
+    }
+
+    /// Hands the left button to the running app when it handles the mouse itself.
+    fn begin_mouse_grab(&mut self) -> bool {
+        let Some(sess) = self.sessions.active() else {
+            return false;
+        };
+        if resolve_click_forward_mode(&sess.grid, sess.scroll_offset).is_none() {
+            return false;
+        }
+        let grab = MouseGrab {
+            session_id: sess.id,
+            cell: self.pointer_cell_for(&sess.grid),
+        };
+        self.send_mouse(&grab, MouseAction::Press);
+        self.mouse_grab = Some(grab);
+        true
+    }
+
+    fn drag_mouse_grab(&mut self) {
+        let Some(mut grab) = self.mouse_grab.take() else {
+            return;
+        };
+        if let Some(sess) = self.sessions.active().filter(|s| s.id == grab.session_id) {
+            let cell = self.pointer_cell_for(&sess.grid);
+            let report = cell != grab.cell && sess.grid.mouse_drag_enabled();
+            grab.cell = cell;
+            if report {
+                self.send_mouse(&grab, MouseAction::Drag);
+            }
+        }
+        self.mouse_grab = Some(grab);
+    }
+
+    /// Re-checks the mode on every event: the app may have exited since the press, and the
+    /// shell underneath must never receive mouse sequences as typed text.
+    fn send_mouse(&mut self, grab: &MouseGrab, action: MouseAction) {
+        let sess = self
+            .sessions
+            .sessions_mut()
+            .iter_mut()
+            .find(|s| s.id == grab.session_id);
+        if let Some(sess) = sess {
+            if let Some(mode) = resolve_click_forward_mode(&sess.grid, sess.scroll_offset) {
+                sess.write_bytes(&encode_left_button(action, mode, grab.cell));
+            }
+        }
     }
 
     fn drag_acp_selection(&mut self) {
@@ -3601,6 +3673,10 @@ impl ApplicationHandler<()> for App {
                     self.request_redraw();
                     return;
                 }
+                if self.mouse_grab.is_some() {
+                    self.drag_mouse_grab();
+                    return;
+                }
                 if self.ui.acp_selecting {
                     self.drag_acp_selection();
                     return;
@@ -3892,6 +3968,73 @@ fn resolve_wheel_forward_mode(
     } else {
         WheelForwardMode::Scrollback
     }
+}
+
+/// Left button held inside an app that handles the mouse; `cell` is a 0-based `(row, col)`.
+struct MouseGrab {
+    session_id: usize,
+    cell: (usize, usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MouseAction {
+    Press,
+    Drag,
+    Release,
+}
+
+/// Mouse encoding for button events, or `None` when Velt should keep them for selection.
+fn resolve_click_forward_mode(
+    grid: &TerminalGrid,
+    scroll_offset: usize,
+) -> Option<WheelForwardMode> {
+    if scroll_offset > 0 {
+        return None;
+    }
+    let mode = resolve_wheel_forward_mode(
+        grid.mouse_tracking_enabled(),
+        grid.sgr_mouse_enabled(),
+        grid.is_alt_screen(),
+        grid.kitty_keyboard_enabled(),
+    );
+    matches!(mode, WheelForwardMode::SgrMouse | WheelForwardMode::X10Mouse).then_some(mode)
+}
+
+fn encode_left_button(
+    action: MouseAction,
+    mode: WheelForwardMode,
+    (row, col): (usize, usize),
+) -> Vec<u8> {
+    if mode == WheelForwardMode::X10Mouse {
+        let button = match action {
+            MouseAction::Press => 0,
+            MouseAction::Drag => 32,
+            MouseAction::Release => 3,
+        };
+        let coord = |v: usize| (v + 1).min(223) as u8 + 32;
+        return vec![0x1b, b'[', b'M', button + 32, coord(col), coord(row)];
+    }
+    let (button, suffix) = match action {
+        MouseAction::Press => (0, 'M'),
+        MouseAction::Drag => (32, 'M'),
+        MouseAction::Release => (0, 'm'),
+    };
+    format!("\x1b[<{button};{};{}{suffix}", col + 1, row + 1).into_bytes()
+}
+
+/// 0-based `(row, col)` under the pointer, clamped to the grid when it leaves the pane.
+fn clamped_pointer_cell(
+    vp: Rect,
+    px: u32,
+    py: u32,
+    cell_w: u32,
+    cell_h: u32,
+    cols: usize,
+    rows: usize,
+) -> (usize, usize) {
+    let col = (px.saturating_sub(vp.x + 8) / cell_w.max(1)) as usize;
+    let row = (py.saturating_sub(vp.y + 6) / cell_h.max(1)) as usize;
+    (row.min(rows.saturating_sub(1)), col.min(cols.saturating_sub(1)))
 }
 
 /// Returns true when the active modifier combination is the primary shortcut modifier
@@ -4431,6 +4574,77 @@ mod tests {
             resolve_wheel_forward_mode(false, false, true, true),
             WheelForwardMode::SgrMouse
         );
+    }
+
+    fn test_grid() -> TerminalGrid {
+        use my_warp::theme::Rgb;
+        TerminalGrid::new(80, 24, Rgb::new(255, 255, 255), Rgb::new(0, 0, 0))
+    }
+
+    #[test]
+    fn clicks_are_forwarded_only_to_mouse_aware_apps() {
+        let mut grid = test_grid();
+        assert_eq!(resolve_click_forward_mode(&grid, 0), None, "plain shell");
+
+        grid.feed(b"\x1b[?1049h");
+        assert_eq!(resolve_click_forward_mode(&grid, 0), None, "pager without mouse");
+
+        // pi on Windows: ConPTY drops its mouse request, so alt-screen + Kitty identifies it
+        grid.feed(b"\x1b[>7u");
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            resolve_click_forward_mode(&grid, 0),
+            Some(WheelForwardMode::SgrMouse)
+        );
+
+        grid.feed(b"\x1b[<u\x1b[?1000h");
+        assert_eq!(
+            resolve_click_forward_mode(&grid, 0),
+            Some(WheelForwardMode::X10Mouse)
+        );
+        grid.feed(b"\x1b[?1006h");
+        assert_eq!(
+            resolve_click_forward_mode(&grid, 0),
+            Some(WheelForwardMode::SgrMouse)
+        );
+        assert_eq!(
+            resolve_click_forward_mode(&grid, 3),
+            None,
+            "scrolled-back text is not the app's live screen"
+        );
+    }
+
+    #[test]
+    fn drags_are_reported_only_when_the_app_asked_for_motion() {
+        let mut grid = test_grid();
+        assert!(grid.mouse_drag_enabled(), "request unseen: assume motion is wanted");
+        grid.feed(b"\x1b[?1000h");
+        assert!(!grid.mouse_drag_enabled());
+        grid.feed(b"\x1b[?1002h");
+        assert!(grid.mouse_drag_enabled());
+    }
+
+    #[test]
+    fn encodes_left_button_press_drag_and_release() {
+        use MouseAction::{Drag, Press, Release};
+        let sgr = WheelForwardMode::SgrMouse;
+        assert_eq!(encode_left_button(Press, sgr, (25, 2)), b"\x1b[<0;3;26M");
+        assert_eq!(encode_left_button(Drag, sgr, (25, 4)), b"\x1b[<32;5;26M");
+        assert_eq!(encode_left_button(Release, sgr, (25, 4)), b"\x1b[<0;5;26m");
+
+        let x10 = WheelForwardMode::X10Mouse;
+        assert_eq!(encode_left_button(Press, x10, (0, 0)), b"\x1b[M !!");
+        assert_eq!(encode_left_button(Drag, x10, (0, 0)), b"\x1b[M@!!");
+        assert_eq!(encode_left_button(Release, x10, (0, 0)), b"\x1b[M#!!");
+    }
+
+    #[test]
+    fn drag_outside_the_pane_clamps_to_the_nearest_cell() {
+        let vp = Rect::new(100, 40, 400, 300);
+        let cell = |px, py| clamped_pointer_cell(vp, px, py, 10, 20, 38, 14);
+        assert_eq!(cell(100 + 8 + 25, 40 + 6 + 45), (2, 2));
+        assert_eq!(cell(0, 0), (0, 0));
+        assert_eq!(cell(5000, 5000), (13, 37));
     }
 
     #[test]
