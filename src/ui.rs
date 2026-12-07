@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 
 pub const SIDEBAR_WIDTH: u32 = 228;
 pub const HEADER_HEIGHT: u32 = 38;
+const HEADER_MENU_ROW_HEIGHT: u32 = 28;
 pub const INPUT_BAR_HEIGHT: u32 = 62;
 pub const SESSION_ROW_HEIGHT: u32 = 36;
 pub const PICKER_ROW_HEIGHT: u32 = 30;
@@ -103,6 +104,7 @@ pub enum HitTarget {
     SessionRow(usize),
     CycleSessionColor(usize),
     CloseSession(usize),
+    HeaderMenuToggle,
     SettingsToggle,
     SnippetsToggle,
     PortsToggle,
@@ -168,6 +170,21 @@ pub enum HitTarget {
     None,
 }
 
+/// Occasional actions grouped under the header overflow button: `(target, label, shortcut)`.
+pub const HEADER_MENU_ITEMS: [(HitTarget, &str, &str); 3] = if cfg!(target_os = "macos") {
+    [
+        (HitTarget::PortsToggle, "Ports", "Cmd+Shift+O"),
+        (HitTarget::SnippetsToggle, "Snippets", "Cmd+K"),
+        (HitTarget::SettingsToggle, "Settings", "Cmd+,"),
+    ]
+} else {
+    [
+        (HitTarget::PortsToggle, "Ports", "Ctrl+Shift+O"),
+        (HitTarget::SnippetsToggle, "Snippets", "Ctrl+K"),
+        (HitTarget::SettingsToggle, "Settings", "Ctrl+,"),
+    ]
+};
+
 #[derive(Debug, Clone)]
 pub struct Layout {
     pub width: u32,
@@ -175,9 +192,7 @@ pub struct Layout {
     pub sidebar: Rect,
     pub user_card: Rect,
     pub sessions_top: u32,
-    pub settings_btn: Rect,
-    pub snippets_btn: Rect,
-    pub ports_btn: Rect,
+    pub menu_btn: Rect,
     pub split_btn: Rect,
     pub acp_btn: Rect,
     pub diff_btn: Rect,
@@ -261,30 +276,16 @@ impl Layout {
         );
 
         let btn_h = header_h.saturating_sub(14);
-        let settings_w = 70;
-        let settings_btn = Rect::new(
-            main_x + main_w.saturating_sub(settings_w + 10),
+        let menu_w = 32;
+        let menu_btn = Rect::new(
+            main_x + main_w.saturating_sub(menu_w + 10),
             7,
-            settings_w,
-            btn_h,
-        );
-        let snippets_w = 72;
-        let snippets_btn = Rect::new(
-            settings_btn.x.saturating_sub(snippets_w + 6),
-            7,
-            snippets_w,
-            btn_h,
-        );
-        let ports_w = 54;
-        let ports_btn = Rect::new(
-            snippets_btn.x.saturating_sub(ports_w + 6),
-            7,
-            ports_w,
+            menu_w,
             btn_h,
         );
         let split_w = 48;
         let split_btn = Rect::new(
-            ports_btn.x.saturating_sub(split_w + 6),
+            menu_btn.x.saturating_sub(split_w + 6),
             7,
             split_w,
             btn_h,
@@ -367,9 +368,7 @@ impl Layout {
             sidebar: Rect::new(0, 0, sidebar_w, height),
             user_card,
             sessions_top,
-            settings_btn,
-            snippets_btn,
-            ports_btn,
+            menu_btn,
             split_btn,
             acp_btn,
             diff_btn,
@@ -382,6 +381,60 @@ impl Layout {
             acp_panel,
             diff_panel,
         }
+    }
+
+    /// Sizes the Diff header button to `label`, or collapses it (and its gap) when `None`.
+    /// Only the pills to its left move; every other header button keeps its position.
+    pub fn with_diff_button(mut self, label: Option<&str>) -> Self {
+        self.diff_btn = match label {
+            Some(label) => {
+                let w = 20 + label.chars().count() as u32 * 7;
+                Rect::new(
+                    self.acp_btn.x.saturating_sub(w + 6),
+                    self.acp_btn.y,
+                    w,
+                    self.acp_btn.h,
+                )
+            }
+            None => Rect::new(self.acp_btn.x, self.acp_btn.y, 0, 0),
+        };
+        let right_x = if label.is_some() {
+            self.diff_btn.x
+        } else {
+            self.acp_btn.x
+        };
+        self.passthrough_pill.x = right_x.saturating_sub(self.passthrough_pill.w + 6);
+        self
+    }
+
+    /// Dropdown below the overflow button, right-aligned with it.
+    pub fn header_menu_panel(&self) -> Rect {
+        let right = self.menu_btn.x + self.menu_btn.w;
+        let w = 210.min(right);
+        let h = HEADER_MENU_ITEMS.len() as u32 * HEADER_MENU_ROW_HEIGHT + 8;
+        Rect::new(right - w, self.header.h + 2, w, h)
+    }
+
+    pub fn header_menu_row(&self, index: usize) -> Rect {
+        let p = self.header_menu_panel();
+        Rect::new(
+            p.x + 4,
+            p.y + 4 + index as u32 * HEADER_MENU_ROW_HEIGHT,
+            p.w.saturating_sub(8),
+            HEADER_MENU_ROW_HEIGHT,
+        )
+    }
+
+    /// Hit-test for the open menu; `None` means the point is outside of it.
+    pub fn header_menu_hit(&self, px: u32, py: u32) -> Option<HitTarget> {
+        if !self.header_menu_panel().contains(px, py) {
+            return None;
+        }
+        let item = HEADER_MENU_ITEMS
+            .iter()
+            .enumerate()
+            .find(|(i, _)| self.header_menu_row(*i).contains(px, py));
+        Some(item.map_or(HitTarget::None, |(_, (target, _, _))| *target))
     }
 
     pub fn session_row_rect(&self, index: usize) -> Rect {
@@ -946,14 +999,8 @@ impl Layout {
             }
         }
 
-        if self.settings_btn.contains(px, py) {
-            return HitTarget::SettingsToggle;
-        }
-        if self.snippets_btn.contains(px, py) {
-            return HitTarget::SnippetsToggle;
-        }
-        if self.ports_btn.contains(px, py) {
-            return HitTarget::PortsToggle;
+        if self.menu_btn.contains(px, py) {
+            return HitTarget::HeaderMenuToggle;
         }
         if self.split_btn.contains(px, py) {
             return HitTarget::SplitToggle;
@@ -1492,6 +1539,19 @@ pub struct DiffUiState {
     pub last_cwd: Option<PathBuf>,
 }
 
+impl DiffUiState {
+    /// Header button text, or `None` when there is nothing to show: no repository or no
+    /// changes. An open panel always keeps its button so it can be toggled off.
+    pub fn button_label(&self) -> Option<String> {
+        match self.files.len() {
+            0 if self.open => Some("Diff".to_string()),
+            0 => None,
+            n if n > 99 => Some("Diff 99+".to_string()),
+            n => Some(format!("Diff {n}")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResizeHandle {
     Sidebar,
@@ -1523,6 +1583,7 @@ pub struct UiState {
     pub update_status: UpdateStatus,
     pub acp_focused: bool,
     pub acp_dropdown_open: bool,
+    pub header_menu_open: bool,
     pub sidebar_width: u32,
     pub acp_width: Option<u32>,
     pub resizing: Option<ResizeHandle>,
@@ -1555,6 +1616,7 @@ impl UiState {
             update_status: UpdateStatus::Idle,
             acp_focused: false,
             acp_dropdown_open: false,
+            header_menu_open: false,
             sidebar_width: SIDEBAR_WIDTH,
             acp_width: None,
             resizing: None,
@@ -1930,27 +1992,30 @@ pub fn render_app(
         theme.border,
     );
 
-    // Top-right header action buttons: [Diff] [ACP] [Split] [Ports] [Snippets] [Settings]
-    let diff_active = ui.diff.open;
-    let diff_bg = if diff_active || ui.hovered == HitTarget::DiffToggle {
-        theme.bg_sidebar_active
-    } else {
-        theme.bg_sidebar_hover
-    };
-    canvas.fill_rect(layout.diff_btn, diff_bg);
-    canvas.stroke_rect(
-        layout.diff_btn,
-        if diff_active { user.accent } else { theme.border },
-    );
-    font.draw_text(
-        &mut canvas,
-        (layout.diff_btn.x + 11) as i32,
-        (layout.diff_btn.y + 5) as i32,
-        FONT_SIZE_SMALL,
-        if diff_active { user.accent } else { theme.fg_primary },
-        "Diff",
-        (layout.diff_btn.x + layout.diff_btn.w - 4) as i32,
-    );
+    // Top-right header action buttons: [Diff N] [ACP] [Split] [...]
+    // Diff is contextual: it only appears when the active folder has git changes.
+    if let Some(diff_label) = ui.diff.button_label().filter(|_| layout.diff_btn.w > 0) {
+        let diff_active = ui.diff.open;
+        let diff_bg = if diff_active || ui.hovered == HitTarget::DiffToggle {
+            theme.bg_sidebar_active
+        } else {
+            theme.bg_sidebar_hover
+        };
+        canvas.fill_rect(layout.diff_btn, diff_bg);
+        canvas.stroke_rect(
+            layout.diff_btn,
+            if diff_active { user.accent } else { theme.border },
+        );
+        font.draw_text(
+            &mut canvas,
+            (layout.diff_btn.x + 11) as i32,
+            (layout.diff_btn.y + 5) as i32,
+            FONT_SIZE_SMALL,
+            if diff_active { user.accent } else { theme.fg_primary },
+            &diff_label,
+            (layout.diff_btn.x + layout.diff_btn.w - 4) as i32,
+        );
+    }
 
     let acp_active = sessions.active().is_some_and(|s| s.acp.open);
     let acp_dot_color = sessions
@@ -2002,65 +2067,30 @@ pub fn render_app(
         (layout.split_btn.x + layout.split_btn.w - 4) as i32,
     );
 
-    let ports_bg = if ui.ports.open || ui.hovered == HitTarget::PortsToggle {
+    // Overflow menu button: three dots, highlighted while any of its panels is open
+    let menu_active =
+        ui.header_menu_open || ui.ports.open || ui.palette.open || ui.settings.open;
+    let menu_bg = if menu_active || ui.hovered == HitTarget::HeaderMenuToggle {
         theme.bg_sidebar_active
     } else {
         theme.bg_sidebar_hover
     };
-    canvas.fill_rect(layout.ports_btn, ports_bg);
+    canvas.fill_rect(layout.menu_btn, menu_bg);
     canvas.stroke_rect(
-        layout.ports_btn,
-        if ui.ports.open { user.accent } else { theme.border },
+        layout.menu_btn,
+        if menu_active { user.accent } else { theme.border },
     );
-    font.draw_text(
-        &mut canvas,
-        (layout.ports_btn.x + 8) as i32,
-        (layout.ports_btn.y + 5) as i32,
-        FONT_SIZE_SMALL,
-        if ui.ports.open { user.accent } else { theme.fg_primary },
-        "Ports",
-        (layout.ports_btn.x + layout.ports_btn.w - 4) as i32,
-    );
-
-    let snip_bg = if ui.palette.open || ui.hovered == HitTarget::SnippetsToggle {
-        theme.bg_sidebar_active
-    } else {
-        theme.bg_sidebar_hover
-    };
-    canvas.fill_rect(layout.snippets_btn, snip_bg);
-    canvas.stroke_rect(
-        layout.snippets_btn,
-        if ui.palette.open { user.accent } else { theme.border },
-    );
-    font.draw_text(
-        &mut canvas,
-        (layout.snippets_btn.x + 10) as i32,
-        (layout.snippets_btn.y + 5) as i32,
-        FONT_SIZE_SMALL,
-        if ui.palette.open { user.accent } else { theme.fg_primary },
-        "Snippets",
-        (layout.snippets_btn.x + layout.snippets_btn.w - 4) as i32,
-    );
-
-    let settings_bg = if ui.settings.open || ui.hovered == HitTarget::SettingsToggle {
-        theme.bg_sidebar_active
-    } else {
-        theme.bg_sidebar_hover
-    };
-    canvas.fill_rect(layout.settings_btn, settings_bg);
-    canvas.stroke_rect(
-        layout.settings_btn,
-        if ui.settings.open { user.accent } else { theme.border },
-    );
-    font.draw_text(
-        &mut canvas,
-        (layout.settings_btn.x + 10) as i32,
-        (layout.settings_btn.y + 5) as i32,
-        FONT_SIZE_SMALL,
-        if ui.settings.open { user.accent } else { theme.fg_primary },
-        "Settings",
-        (layout.settings_btn.x + layout.settings_btn.w - 4) as i32,
-    );
+    for i in 0..3 {
+        canvas.fill_rect(
+            Rect::new(
+                layout.menu_btn.x + 8 + i * 6,
+                layout.menu_btn.y + (layout.menu_btn.h / 2).saturating_sub(1),
+                3,
+                3,
+            ),
+            if menu_active { user.accent } else { theme.fg_primary },
+        );
+    }
 
     if let Some(active) = sessions.active() {
         canvas.fill_rect(
@@ -2531,6 +2561,39 @@ pub fn render_app(
     // 16. Settings (Preferences) modal overlay
     if ui.settings.open {
         render_settings_panel(&mut canvas, layout, font, theme, user, ui, cfg);
+    }
+
+    // 17. Header overflow menu (above every other overlay)
+    if ui.header_menu_open {
+        let panel = layout.header_menu_panel();
+        canvas.fill_rect(panel, theme.bg_header);
+        canvas.stroke_rect(panel, user.accent);
+        for (i, (target, label, shortcut)) in HEADER_MENU_ITEMS.iter().enumerate() {
+            let r = layout.header_menu_row(i);
+            if ui.hovered == *target {
+                canvas.fill_rect(r, theme.bg_sidebar_active);
+            }
+            let shortcut_w = font.measure_text(shortcut, FONT_SIZE_SMALL);
+            let shortcut_x = (r.x + r.w).saturating_sub(shortcut_w + 8);
+            font.draw_text(
+                &mut canvas,
+                (r.x + 10) as i32,
+                (r.y + 6) as i32,
+                FONT_SIZE_UI,
+                theme.fg_primary,
+                label,
+                shortcut_x as i32,
+            );
+            font.draw_text(
+                &mut canvas,
+                shortcut_x as i32,
+                (r.y + 7) as i32,
+                FONT_SIZE_SMALL,
+                theme.fg_muted,
+                shortcut,
+                (r.x + r.w) as i32,
+            );
+        }
     }
 }
 
@@ -4239,7 +4302,7 @@ fn render_diff_panel(
     if let Some(content_r) = layout.diff_content_rect() {
         canvas.fill_rect(content_r, theme.bg_terminal);
 
-        if ui.diff.loading_diff {
+        if ui.diff.loading_diff && ui.diff.diff_lines.is_empty() {
             font.draw_text(
                 canvas,
                 (content_r.x + 12) as i32,
@@ -4895,15 +4958,15 @@ mod tests {
 
         assert_eq!(
             layout.hit_test(
-                layout.settings_btn.x + 10,
-                layout.settings_btn.y + 10,
+                layout.menu_btn.x + 10,
+                layout.menu_btn.y + 10,
                 2,
                 3,
                 false,
                 0,
                 false
             ),
-            HitTarget::SettingsToggle
+            HitTarget::HeaderMenuToggle
         );
 
         assert_eq!(
@@ -5107,6 +5170,92 @@ mod tests {
             Some(420),
         );
         assert_eq!(diff_custom.diff_panel.unwrap().w, 420);
+    }
+
+    #[test]
+    fn diff_button_label_only_appears_with_changes_or_open_panel() {
+        let file = ChangedFile {
+            path: "src/main.rs".into(),
+            status: FileChangeStatus::Modified,
+            staged: false,
+            unstaged: true,
+        };
+        let mut diff = DiffUiState::default();
+        assert_eq!(diff.button_label(), None, "no repository");
+
+        diff.repo_root = Some(PathBuf::from("repo"));
+        assert_eq!(diff.button_label(), None, "clean repository");
+
+        diff.open = true;
+        assert_eq!(diff.button_label().as_deref(), Some("Diff"));
+
+        diff.open = false;
+        diff.files = vec![file.clone(); 3];
+        assert_eq!(diff.button_label().as_deref(), Some("Diff 3"));
+
+        diff.files = vec![file; 100];
+        assert_eq!(diff.button_label().as_deref(), Some("Diff 99+"));
+    }
+
+    #[test]
+    fn header_menu_groups_occasional_actions_under_one_button() {
+        let layout = Layout::compute(1120, 720);
+        assert_eq!(layout.split_btn.x + layout.split_btn.w + 6, layout.menu_btn.x);
+
+        let panel = layout.header_menu_panel();
+        assert!(panel.y >= layout.header.h);
+        assert!(panel.x + panel.w <= layout.width);
+
+        let expected = [
+            HitTarget::PortsToggle,
+            HitTarget::SnippetsToggle,
+            HitTarget::SettingsToggle,
+        ];
+        for (i, want) in expected.into_iter().enumerate() {
+            let row = layout.header_menu_row(i);
+            assert!(row.y + row.h <= panel.y + panel.h);
+            assert_eq!(layout.header_menu_hit(row.x + 5, row.y + 5), Some(want));
+        }
+
+        // Padding belongs to the menu, so clicks never reach the terminal underneath
+        assert_eq!(
+            layout.header_menu_hit(panel.x, panel.y),
+            Some(HitTarget::None)
+        );
+        assert_eq!(layout.header_menu_hit(panel.x - 1, panel.y), None);
+    }
+
+    #[test]
+    fn header_menu_stays_inside_narrow_windows() {
+        let layout = Layout::compute_with_sidebar(160, 400, false);
+        let panel = layout.header_menu_panel();
+        assert!(panel.x + panel.w <= layout.width);
+    }
+
+    #[test]
+    fn hidden_diff_button_frees_its_space_and_is_not_clickable() {
+        let shown = Layout::compute(1120, 720).with_diff_button(Some("Diff 3"));
+        let hidden = Layout::compute(1120, 720).with_diff_button(None);
+        let (px, py) = (shown.diff_btn.x + 10, shown.diff_btn.y + 5);
+
+        assert_eq!(
+            shown.hit_test(px, py, 1, 1, false, 0, false),
+            HitTarget::DiffToggle
+        );
+        assert_ne!(
+            hidden.hit_test(px, py, 1, 1, false, 0, false),
+            HitTarget::DiffToggle
+        );
+        assert_eq!(shown.diff_btn.x + shown.diff_btn.w + 6, shown.acp_btn.x);
+        assert_eq!(
+            shown.passthrough_pill.x + shown.passthrough_pill.w + 6,
+            shown.diff_btn.x
+        );
+        assert_eq!(
+            hidden.passthrough_pill.x + hidden.passthrough_pill.w + 6,
+            hidden.acp_btn.x
+        );
+        assert_eq!(hidden.acp_btn.x, shown.acp_btn.x);
     }
 
     #[test]

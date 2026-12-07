@@ -358,6 +358,8 @@ pub fn format_untracked_file(bytes: &[u8], max_lines: usize) -> (Vec<DiffLine>, 
 fn git_command(cwd: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.current_dir(cwd);
+    // Runs in the background: never take `index.lock` from the user's own git commands
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;

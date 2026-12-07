@@ -85,6 +85,7 @@ struct App {
     usage_rx: Option<Receiver<AgentUsage>>,
     ports_rx: Option<Receiver<Vec<ListeningPort>>>,
     diff_status_rx: Option<Receiver<(std::path::PathBuf, GitStatusResult)>>,
+    diff_refresh_queued: bool,
     diff_file_rx: Option<Receiver<GitDiffResult>>,
     update_check_rx: Option<Receiver<Result<Option<ReleaseInfo>, String>>>,
     update_check_manual: bool,
@@ -217,6 +218,7 @@ impl App {
             usage_rx: None,
             ports_rx: None,
             diff_status_rx: None,
+            diff_refresh_queued: false,
             diff_file_rx: None,
             update_check_rx: None,
             update_check_manual: false,
@@ -591,6 +593,20 @@ impl App {
         self.sessions.active().is_some_and(|s| s.acp.open)
     }
 
+    fn compute_layout(&self, width: u32, height: u32) -> Layout {
+        Layout::compute_with_sizes(
+            width,
+            height,
+            self.ui.sidebar_visible,
+            self.ui.sidebar_width,
+            self.is_acp_open(),
+            self.ui.acp_width,
+            self.ui.diff.open,
+            self.ui.diff.width,
+        )
+        .with_diff_button(self.ui.diff.button_label().as_deref())
+    }
+
     fn recompute_layout(&mut self) {
         if !self.is_acp_open() {
             self.ui.acp_focused = false;
@@ -602,18 +618,9 @@ impl App {
         if !self.ui.diff.open && self.ui.resizing == Some(ResizeHandle::DiffPanel) {
             self.ui.resizing = None;
         }
-        self.layout = Layout::compute_with_sizes(
-            self.layout.width,
-            self.layout.height,
-            self.ui.sidebar_visible,
-            self.ui.sidebar_width,
-            self.is_acp_open(),
-            self.ui.acp_width,
-            self.ui.diff.open,
-            self.ui.diff.width,
-        );
+        self.layout = self.compute_layout(self.layout.width, self.layout.height);
         self.resize_sessions_for_current_layout();
-        self.sync_diff_cwd_if_open();
+        self.sync_diff_cwd();
     }
 
     fn toggle_diff_panel(&mut self) {
@@ -637,14 +644,16 @@ impl App {
         self.ui.diff.open = opening;
         self.recompute_layout();
         if opening {
+            // The file list is already known from the header button: load its diff right away
+            self.ui.diff.diff_lines.clear();
+            self.load_selected_diff_async();
             self.refresh_diff_status_async();
         }
     }
 
-    fn sync_diff_cwd_if_open(&mut self) {
-        if !self.ui.diff.open {
-            return;
-        }
+    /// Reloads git status when the active folder changed, even with the panel closed,
+    /// because the header button depends on it.
+    fn sync_diff_cwd(&mut self) {
         let Some(cwd) = self.sessions.active().map(|s| s.cwd.clone()) else {
             return;
         };
@@ -658,6 +667,11 @@ impl App {
             return;
         };
         self.ui.diff.last_cwd = Some(cwd.clone());
+        if self.diff_status_rx.is_some() {
+            // One `git status` at a time: run again once the current one returns
+            self.diff_refresh_queued = true;
+            return;
+        }
         self.ui.diff.loading_status = true;
         self.ui.diff.error = None;
         let (tx, rx) = mpsc::channel();
@@ -726,7 +740,13 @@ impl App {
                 Ok((cwd, status)) => {
                     self.diff_status_rx = None;
                     self.ui.diff.loading_status = false;
-                    self.ui.diff.last_cwd = Some(cwd);
+                    let rerun = std::mem::take(&mut self.diff_refresh_queued);
+                    if self.ui.diff.last_cwd.as_ref() != Some(&cwd) {
+                        // The active folder changed while this ran: drop the stale result
+                        self.refresh_diff_status_async();
+                        return true;
+                    }
+                    let same_repo = self.ui.diff.repo_root == status.repo_root;
                     let prev_path = self
                         .ui
                         .diff
@@ -737,11 +757,20 @@ impl App {
                     self.ui.diff.branch = status.branch;
                     self.ui.diff.files = status.files;
                     self.ui.diff.error = status.error;
-                    self.ui.diff.file_list_scroll = 0;
-                    self.ui.diff.diff_scroll = 0;
+                    let visible_files = self.layout.diff_file_list_rect().map_or(0, |r| {
+                        (r.h.saturating_sub(4) / DIFF_FILE_ROW_HEIGHT) as usize
+                    });
+                    self.ui.diff.file_list_scroll = if same_repo {
+                        let max_scroll =
+                            self.ui.diff.files.len().saturating_sub(visible_files.max(1));
+                        self.ui.diff.file_list_scroll.min(max_scroll)
+                    } else {
+                        0
+                    };
 
                     if self.ui.diff.files.is_empty() {
                         self.ui.diff.selected_index = None;
+                        self.ui.diff.diff_scroll = 0;
                         self.ui.diff.diff_lines.clear();
                         self.ui.diff.additions = 0;
                         self.ui.diff.deletions = 0;
@@ -753,13 +782,30 @@ impl App {
                             .and_then(|p| self.ui.diff.files.iter().position(|f| f.path == p))
                             .unwrap_or(0);
                         self.ui.diff.selected_index = Some(new_idx);
-                        self.load_selected_diff_async();
+                        // Background refreshes keep the reader's place in the same file
+                        let same_file = same_repo
+                            && prev_path.as_deref()
+                                == Some(self.ui.diff.files[new_idx].path.as_str());
+                        if !same_file || !self.ui.diff.open {
+                            self.ui.diff.diff_scroll = 0;
+                            self.ui.diff.diff_lines.clear();
+                        }
+                        if self.ui.diff.open {
+                            self.load_selected_diff_async();
+                        }
+                    }
+                    self.layout = self.compute_layout(self.layout.width, self.layout.height);
+                    if rerun {
+                        self.refresh_diff_status_async();
                     }
                     changed = true;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.diff_status_rx = None;
                     self.ui.diff.loading_status = false;
+                    if std::mem::take(&mut self.diff_refresh_queued) {
+                        self.refresh_diff_status_async();
+                    }
                     changed = true;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -779,6 +825,14 @@ impl App {
                         .is_some_and(|f| f.path == res.path);
                     if matches_selected {
                         self.ui.diff.diff_lines = res.lines;
+                        // The diff may have shrunk while its scroll position was kept
+                        let visible = self
+                            .layout
+                            .diff_content_rect()
+                            .map_or(0, |r| (r.h / DIFF_LINE_HEIGHT) as usize);
+                        let max_scroll =
+                            self.ui.diff.diff_lines.len().saturating_sub(visible.max(1));
+                        self.ui.diff.diff_scroll = self.ui.diff.diff_scroll.min(max_scroll);
                         self.ui.diff.additions = res.additions;
                         self.ui.diff.deletions = res.deletions;
                         self.ui.diff.truncated = res.truncated;
@@ -864,12 +918,19 @@ impl App {
         let active_idx = self.sessions.active_index();
         let mut any_changed = false;
         let mut any_more = false;
+        let mut turn_finished = false;
         for (idx, sess) in self.sessions.sessions_mut().iter_mut().enumerate() {
+            let was_pending = sess.acp.chat.is_prompt_pending();
             let (changed, more) = sess.acp.poll();
+            turn_finished |= was_pending && !sess.acp.chat.is_prompt_pending();
             if changed && idx == active_idx {
                 any_changed = true;
             }
             any_more |= more;
+        }
+        if turn_finished {
+            // The agent may have edited files
+            self.refresh_diff_status_async();
         }
         (any_changed, any_more)
     }
@@ -1020,6 +1081,12 @@ impl App {
     }
 
     fn hit_test_all(&self, px: u32, py: u32, suggestion_count: usize) -> HitTarget {
+        if self.ui.header_menu_open {
+            if let Some(hit) = self.layout.header_menu_hit(px, py) {
+                return hit;
+            }
+        }
+
         if self.ui.history_modal.open && !self.ui.settings.open {
             let p = self.layout.palette_panel();
             if p.contains(px, py) {
@@ -1606,16 +1673,7 @@ impl App {
         self.phys_width = width;
         self.phys_height = height;
         let (lw, lh) = Self::logical_size_from_physical(width, height, self.scale_factor);
-        self.layout = Layout::compute_with_sizes(
-            lw,
-            lh,
-            self.ui.sidebar_visible,
-            self.ui.sidebar_width,
-            self.is_acp_open(),
-            self.ui.acp_width,
-            self.ui.diff.open,
-            self.ui.diff.width,
-        );
+        self.layout = self.compute_layout(lw, lh);
         if let Some(ref mut surface) = self.surface {
             if let (Some(w), Some(h)) = (NonZeroU32::new(width), NonZeroU32::new(height)) {
                 let _ = surface.resize(w, h);
@@ -1632,16 +1690,7 @@ impl App {
         if self.phys_width > 0 && self.phys_height > 0 {
             let (lw, lh) =
                 Self::logical_size_from_physical(self.phys_width, self.phys_height, self.scale_factor);
-            self.layout = Layout::compute_with_sizes(
-                lw,
-                lh,
-                self.ui.sidebar_visible,
-                self.ui.sidebar_width,
-                self.is_acp_open(),
-                self.ui.acp_width,
-                self.ui.diff.open,
-                self.ui.diff.width,
-            );
+            self.layout = self.compute_layout(lw, lh);
             self.resize_sessions_for_current_layout();
         }
         self.ui.clear_selection();
@@ -1708,7 +1757,14 @@ impl App {
         let (px, py) = self.cursor_pos;
         let (suggestions, _) = self.current_suggestions();
         let hit = self.hit_test_all(px, py, suggestions.len());
+        // Any click dismisses the header menu, whether or not it picked an item
+        let menu_was_open = std::mem::take(&mut self.ui.header_menu_open);
         match hit {
+            HitTarget::HeaderMenuToggle => {
+                self.ui.picker_open = false;
+                self.ui.acp_dropdown_open = false;
+                self.ui.header_menu_open = !menu_was_open;
+            }
             HitTarget::HistoryClose => {
                 self.ui.history_modal.open = false;
             }
@@ -1997,6 +2053,7 @@ impl App {
                 if idx < self.ui.diff.files.len() {
                     self.ui.diff.selected_index = Some(idx);
                     self.ui.diff.diff_scroll = 0;
+                    self.ui.diff.diff_lines.clear();
                     self.load_selected_diff_async();
                 }
             }
@@ -2115,13 +2172,13 @@ impl App {
                         self.sessions.select(left_idx);
                         self.ui.clear_selection();
                         self.last_term_click = None;
-                        self.sync_diff_cwd_if_open();
+                        self.sync_diff_cwd();
                     } else if right_vp.contains(px, py) && self.sessions.active_index() != right_idx
                     {
                         self.sessions.select(right_idx);
                         self.ui.clear_selection();
                         self.last_term_click = None;
-                        self.sync_diff_cwd_if_open();
+                        self.sync_diff_cwd();
                     }
                 }
                 let active_vp = self.active_pane_rect();
@@ -2589,6 +2646,13 @@ impl App {
             return;
         }
         self.ui.toast = None;
+        // Typing dismisses the header menu; Escape does only that
+        if std::mem::take(&mut self.ui.header_menu_open) {
+            self.request_redraw();
+            if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
+                return;
+            }
+        }
 
         let ctrl = self.modifiers.control_key();
         let shift = self.modifiers.shift_key();
@@ -3438,16 +3502,7 @@ impl ApplicationHandler<()> for App {
             let _ = surface.resize(w, h);
             let (lw, lh) =
                 Self::logical_size_from_physical(size.width, size.height, self.scale_factor);
-            self.layout = Layout::compute_with_sizes(
-                lw,
-                lh,
-                self.ui.sidebar_visible,
-                self.ui.sidebar_width,
-                self.is_acp_open(),
-                self.ui.acp_width,
-                self.ui.diff.open,
-                self.ui.diff.width,
-            );
+            self.layout = self.compute_layout(lw, lh);
             self.resize_sessions_for_current_layout();
         }
 
@@ -3469,8 +3524,10 @@ impl ApplicationHandler<()> for App {
         let ports_changed = self.poll_ports();
         let diff_changed = self.poll_diff();
         let updates_changed = self.poll_updates();
-        if sess_changed {
-            self.sync_diff_cwd_if_open();
+        if self.sessions.take_command_finished() {
+            self.refresh_diff_status_async();
+        } else if sess_changed {
+            self.sync_diff_cwd();
         }
         if sess_changed
             || acp_changed
@@ -3507,6 +3564,10 @@ impl ApplicationHandler<()> for App {
             }
             WindowEvent::Focused(focused) => {
                 self.window_focused = focused;
+                if focused {
+                    // Files may have changed in an editor while Velt was in the background
+                    self.refresh_diff_status_async();
+                }
             }
             WindowEvent::Resized(size) => self.handle_resize(size.width, size.height),
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -3533,16 +3594,7 @@ impl ApplicationHandler<()> for App {
                                 Some(self.layout.width.saturating_sub(self.cursor_pos.0));
                         }
                     }
-                    self.layout = Layout::compute_with_sizes(
-                        self.layout.width,
-                        self.layout.height,
-                        self.ui.sidebar_visible,
-                        self.ui.sidebar_width,
-                        self.is_acp_open(),
-                        self.ui.acp_width,
-                        self.ui.diff.open,
-                        self.ui.diff.width,
-                    );
+                    self.layout = self.compute_layout(self.layout.width, self.layout.height);
                     if let Some(ref w) = self.window {
                         w.set_cursor(CursorIcon::EwResize);
                     }

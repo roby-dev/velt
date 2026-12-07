@@ -62,6 +62,7 @@ pub struct Session {
     last_notify_at: Option<Instant>,
     last_was_builtin: bool,
     shell_reports_cwd: bool,
+    command_finished: bool,
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
     child: Box<dyn Child + Send + Sync>,
@@ -194,6 +195,7 @@ impl Session {
             last_notify_at: None,
             last_was_builtin: false,
             shell_reports_cwd: false,
+            command_finished: false,
             master: pair.master,
             writer,
             child,
@@ -216,6 +218,8 @@ impl Session {
                     }
                     if let Some(reported) = self.grid.take_reported_cwd() {
                         self.apply_reported_cwd(reported);
+                        // The shell reports its cwd each time it draws a prompt
+                        self.command_finished = true;
                     }
                     if self.grid.take_screen_cleared() {
                         // `cls` / `clear` wiped every line the blocks were anchored to
@@ -270,6 +274,7 @@ impl Session {
         // When a TUI/agent exits alternate screen back to the normal shell, restore Velt Input automatically.
         if was_alt && !self.grid.is_alt_screen() {
             self.input.passthrough = false;
+            self.command_finished = true;
         }
         // Finalize active block's elapsed duration once the shell prompt reappears
         if changed && !self.grid.is_alt_screen() {
@@ -282,6 +287,7 @@ impl Session {
                         if trimmed.ends_with('>') || trimmed.ends_with('$') || trimmed.ends_with('#') || trimmed.ends_with('%') {
                             let elapsed = last.started_at.elapsed();
                             last.duration = Some(elapsed);
+                            self.command_finished = true;
                             if elapsed >= crate::notify::LONG_COMMAND_NOTIFY_THRESHOLD {
                                 self.last_notify_at = Some(Instant::now());
                                 self.pending_notifications.push(
@@ -902,6 +908,15 @@ impl SessionManager {
         any
     }
 
+    /// Returns `true` once after any session finished a command since the last call.
+    pub fn take_command_finished(&mut self) -> bool {
+        let mut any = false;
+        for session in &mut self.sessions {
+            any |= std::mem::take(&mut session.command_finished);
+        }
+        any
+    }
+
     /// Drains all pending desktop notifications across every open session.
     pub fn take_notifications(&mut self) -> Vec<crate::notify::DesktopNotification> {
         let mut out = Vec::new();
@@ -991,10 +1006,12 @@ mod tests {
         assert!(wait_for(&mut s, &child), "cwd must follow the shell, got {:?}", s.cwd);
 
         // A cd that fails in the shell must NOT move the tracked cwd
+        s.command_finished = false;
         s.submit_command("cd remediacion-fuerzabruta\\", accent);
         thread::sleep(Duration::from_millis(1500));
         s.poll_output();
         assert_eq!(s.cwd, child);
+        assert!(s.command_finished, "a new prompt must signal command completion");
 
         drop(s);
         let _ = std::fs::remove_dir_all(&base);
