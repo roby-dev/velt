@@ -7,7 +7,7 @@ use my_warp::ui::{
 fn transcript_text_can_be_selected_by_pointer() {
     let fonts = discover_system_mono_fonts();
     let mut font = FontRenderer::load_with_config(None, 15.0, &fonts).unwrap();
-    let layout = Layout::compute_with_sizes(1200, 800, true, 240, true, None);
+    let layout = Layout::compute_with_sizes(1200, 800, true, 240, true, None, false, None);
     let mut state = AcpSessionState::default();
     state.open = true;
     state.turns.push(AcpTurn {
@@ -36,6 +36,6 @@ fn transcript_text_can_be_selected_by_pointer() {
 
     state.turns.clear();
     state.open = false;
-    let closed = Layout::compute_with_sizes(1200, 800, true, 240, false, None);
+    let closed = Layout::compute_with_sizes(1200, 800, true, 240, false, None, false, None);
     assert!(acp_caret_at(&closed, &state, &mut font, right, area.y + 2, true).is_none());
 }

@@ -1,6 +1,7 @@
 use crate::acp::{parse_markdown, AcpSessionState, Agent, ConnectionState, MdLineKind};
 use crate::complete::{abbreviate_path, CompletionItem, CompletionKind};
 use crate::config::{format_hex_color, parse_hex_color, UserConfig, PRESET_ACCENTS, THEME_PRESETS};
+use crate::git_diff::{ChangedFile, DiffLine, DiffLineKind, FileChangeStatus};
 use crate::history::HistoryStore;
 use crate::input::{InputBar, TokenKind};
 use crate::plugins::{format_compact_tokens, AgentUsage};
@@ -13,7 +14,7 @@ use crate::theme::{Rgb, Theme, UserIdentity};
 use crate::updater::{UpdateStatus, CURRENT_VERSION};
 use fontdue::{Font, FontSettings, Metrics};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const SIDEBAR_WIDTH: u32 = 228;
 pub const HEADER_HEIGHT: u32 = 38;
@@ -21,6 +22,8 @@ pub const INPUT_BAR_HEIGHT: u32 = 62;
 pub const SESSION_ROW_HEIGHT: u32 = 36;
 pub const PICKER_ROW_HEIGHT: u32 = 30;
 pub const SUGGESTION_ROW_HEIGHT: u32 = 26;
+pub const DIFF_FILE_ROW_HEIGHT: u32 = 24;
+pub const DIFF_LINE_HEIGHT: u32 = 17;
 pub const FONT_SIZE_UI: f32 = 13.5;
 pub const FONT_SIZE_SMALL: f32 = 11.5;
 
@@ -149,8 +152,15 @@ pub enum HitTarget {
     AcpAutoToggle,
     AcpPermissionApprove,
     AcpPermissionReject,
+    DiffToggle,
+    DiffClose,
+    DiffRefresh,
+    DiffFileRow(usize),
+    DiffFileList,
+    DiffContent,
     ResizeSidebar,
     ResizeAcp,
+    ResizeDiffPanel,
     ScrollToBottom,
     TerminalScrollbar,
     TerminalViewport,
@@ -170,6 +180,7 @@ pub struct Layout {
     pub ports_btn: Rect,
     pub split_btn: Rect,
     pub acp_btn: Rect,
+    pub diff_btn: Rect,
     pub new_session_btn: Rect,
     pub dup_session_btn: Rect,
     pub header: Rect,
@@ -177,6 +188,7 @@ pub struct Layout {
     pub viewport: Rect,
     pub input_bar: Rect,
     pub acp_panel: Option<Rect>,
+    pub diff_panel: Option<Rect>,
 }
 
 impl Layout {
@@ -194,9 +206,19 @@ impl Layout {
         sidebar_visible: bool,
         acp_open: bool,
     ) -> Self {
-        Self::compute_with_sizes(width, height, sidebar_visible, SIDEBAR_WIDTH, acp_open, None)
+        Self::compute_with_sizes(
+            width,
+            height,
+            sidebar_visible,
+            SIDEBAR_WIDTH,
+            acp_open,
+            None,
+            false,
+            None,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn compute_with_sizes(
         width: u32,
         height: u32,
@@ -204,6 +226,8 @@ impl Layout {
         sidebar_width: u32,
         acp_open: bool,
         acp_width: Option<u32>,
+        diff_open: bool,
+        diff_width: Option<u32>,
     ) -> Self {
         let sidebar_w = if sidebar_visible {
             let max_sw = (width / 2).max(120).min(width);
@@ -272,15 +296,22 @@ impl Layout {
             acp_w_btn,
             btn_h,
         );
+        let diff_w_btn = 48;
+        let diff_btn = Rect::new(
+            acp_btn.x.saturating_sub(diff_w_btn + 6),
+            7,
+            diff_w_btn,
+            btn_h,
+        );
         let pill_w = 104;
         let passthrough_pill = Rect::new(
-            acp_btn.x.saturating_sub(pill_w + 6),
+            diff_btn.x.saturating_sub(pill_w + 6),
             7,
             pill_w,
             btn_h,
         );
 
-        let (term_w, acp_panel) = if acp_open && main_w > 0 {
+        let (term_w, acp_panel, diff_panel) = if acp_open && main_w > 0 {
             let panel_w = if let Some(custom) = acp_width {
                 let max_aw = main_w.saturating_sub(180).max(main_w / 2);
                 let min_aw = 220.min(max_aw);
@@ -301,9 +332,33 @@ impl Layout {
                     panel_w,
                     viewport_h + input_h,
                 )),
+                None,
+            )
+        } else if diff_open && main_w > 0 {
+            let panel_w = if let Some(custom) = diff_width {
+                let max_dw = main_w.saturating_sub(180).max(main_w / 2);
+                let min_dw = 240.min(max_dw);
+                custom.clamp(min_dw, max_dw)
+            } else if main_w >= 460 {
+                (main_w * 40 / 100)
+                    .clamp(300, 520)
+                    .min(main_w.saturating_sub(180))
+            } else {
+                main_w / 2
+            };
+            let tw = main_w.saturating_sub(panel_w + 1);
+            (
+                tw,
+                None,
+                Some(Rect::new(
+                    main_x + tw + 1,
+                    header_h,
+                    panel_w,
+                    viewport_h + input_h,
+                )),
             )
         } else {
-            (main_w, None)
+            (main_w, None, None)
         };
 
         Self {
@@ -317,6 +372,7 @@ impl Layout {
             ports_btn,
             split_btn,
             acp_btn,
+            diff_btn,
             new_session_btn,
             dup_session_btn,
             header: Rect::new(main_x, 0, main_w, header_h),
@@ -324,6 +380,7 @@ impl Layout {
             viewport: Rect::new(main_x, header_h, term_w, viewport_h),
             input_bar: Rect::new(main_x, header_h + viewport_h, term_w, input_h),
             acp_panel,
+            diff_panel,
         }
     }
 
@@ -700,6 +757,75 @@ impl Layout {
         Some(Rect::new(p.x.saturating_sub(4), p.y, 7, p.h))
     }
 
+    pub fn diff_header_rect(&self) -> Option<Rect> {
+        let p = self.diff_panel?;
+        Some(Rect::new(p.x, p.y, p.w, 36.min(p.h)))
+    }
+
+    pub fn diff_close_rect(&self) -> Option<Rect> {
+        let h = self.diff_header_rect()?;
+        Some(Rect::new(h.x + h.w.saturating_sub(28), h.y + 7, 20, 22))
+    }
+
+    pub fn diff_refresh_rect(&self) -> Option<Rect> {
+        let h = self.diff_header_rect()?;
+        let close = self.diff_close_rect()?;
+        Some(Rect::new(close.x.saturating_sub(66), h.y + 7, 60, 22))
+    }
+
+    pub fn diff_divider_rect(&self) -> Option<Rect> {
+        let p = self.diff_panel?;
+        Some(Rect::new(p.x.saturating_sub(4), p.y, 7, p.h))
+    }
+
+    pub fn diff_file_list_rect(&self) -> Option<Rect> {
+        let p = self.diff_panel?;
+        let hdr = self.diff_header_rect()?;
+        let body_h = p.h.saturating_sub(hdr.h);
+        if body_h == 0 {
+            return None;
+        }
+        let max_list = body_h.saturating_sub(60);
+        let list_h = ((body_h * 30) / 100).clamp(90, 220).min(max_list);
+        Some(Rect::new(p.x, hdr.y + hdr.h, p.w, list_h))
+    }
+
+    pub fn diff_file_row_rect(&self, visible_idx: usize) -> Option<Rect> {
+        let list = self.diff_file_list_rect()?;
+        let y = list.y + 4 + (visible_idx as u32) * DIFF_FILE_ROW_HEIGHT;
+        if y + DIFF_FILE_ROW_HEIGHT > list.y + list.h {
+            return None;
+        }
+        Some(Rect::new(
+            list.x + 4,
+            y,
+            list.w.saturating_sub(8),
+            DIFF_FILE_ROW_HEIGHT.saturating_sub(2),
+        ))
+    }
+
+    pub fn diff_content_header_rect(&self) -> Option<Rect> {
+        let p = self.diff_panel?;
+        let list = self.diff_file_list_rect()?;
+        let y = list.y + list.h;
+        let rem = (p.y + p.h).saturating_sub(y);
+        if rem == 0 {
+            return None;
+        }
+        Some(Rect::new(p.x, y, p.w, 26.min(rem)))
+    }
+
+    pub fn diff_content_rect(&self) -> Option<Rect> {
+        let p = self.diff_panel?;
+        let chdr = self.diff_content_header_rect()?;
+        let y = chdr.y + chdr.h;
+        let rem = (p.y + p.h).saturating_sub(y);
+        if rem == 0 {
+            return None;
+        }
+        Some(Rect::new(p.x, y, p.w, rem))
+    }
+
     pub fn acp_permission_approve_rect(&self) -> Option<Rect> {
         let card = self.acp_permission_card_rect()?;
         Some(Rect::new(card.x + 8, card.y + card.h.saturating_sub(28), 82, 22))
@@ -834,6 +960,9 @@ impl Layout {
         }
         if self.acp_btn.contains(px, py) {
             return HitTarget::AcpToggle;
+        }
+        if self.diff_btn.contains(px, py) {
+            return HitTarget::DiffToggle;
         }
         if self.sidebar.w > 0 {
             if self.new_session_btn.contains(px, py) {
@@ -1343,10 +1472,31 @@ impl Default for HistoryModalUiState {
     }
 }
 
+#[derive(Default)]
+pub struct DiffUiState {
+    pub open: bool,
+    pub width: Option<u32>,
+    pub loading_status: bool,
+    pub loading_diff: bool,
+    pub repo_root: Option<PathBuf>,
+    pub branch: Option<String>,
+    pub files: Vec<ChangedFile>,
+    pub selected_index: Option<usize>,
+    pub diff_lines: Vec<DiffLine>,
+    pub additions: usize,
+    pub deletions: usize,
+    pub truncated: bool,
+    pub error: Option<String>,
+    pub file_list_scroll: usize,
+    pub diff_scroll: usize,
+    pub last_cwd: Option<PathBuf>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResizeHandle {
     Sidebar,
     AcpPanel,
+    DiffPanel,
 }
 
 pub struct UiState {
@@ -1368,6 +1518,7 @@ pub struct UiState {
     pub palette: PaletteUiState,
     pub history_modal: HistoryModalUiState,
     pub ports: PortsUiState,
+    pub diff: DiffUiState,
     pub settings: SettingsUiState,
     pub update_status: UpdateStatus,
     pub acp_focused: bool,
@@ -1399,6 +1550,7 @@ impl UiState {
             palette: PaletteUiState::default(),
             history_modal: HistoryModalUiState::default(),
             ports: PortsUiState::default(),
+            diff: DiffUiState::default(),
             settings: SettingsUiState::from_config(cfg, active_accent),
             update_status: UpdateStatus::Idle,
             acp_focused: false,
@@ -1778,7 +1930,28 @@ pub fn render_app(
         theme.border,
     );
 
-    // Top-right header action buttons: [ACP] [Split] [Ports] [Snippets] [Settings]
+    // Top-right header action buttons: [Diff] [ACP] [Split] [Ports] [Snippets] [Settings]
+    let diff_active = ui.diff.open;
+    let diff_bg = if diff_active || ui.hovered == HitTarget::DiffToggle {
+        theme.bg_sidebar_active
+    } else {
+        theme.bg_sidebar_hover
+    };
+    canvas.fill_rect(layout.diff_btn, diff_bg);
+    canvas.stroke_rect(
+        layout.diff_btn,
+        if diff_active { user.accent } else { theme.border },
+    );
+    font.draw_text(
+        &mut canvas,
+        (layout.diff_btn.x + 11) as i32,
+        (layout.diff_btn.y + 5) as i32,
+        FONT_SIZE_SMALL,
+        if diff_active { user.accent } else { theme.fg_primary },
+        "Diff",
+        (layout.diff_btn.x + layout.diff_btn.w - 4) as i32,
+    );
+
     let acp_active = sessions.active().is_some_and(|s| s.acp.open);
     let acp_dot_color = sessions
         .active()
@@ -2270,6 +2443,13 @@ pub fn render_app(
                 user,
                 ui,
             );
+        }
+    }
+
+    // 11c. Optional Git Diff side panel
+    if let Some(panel) = layout.diff_panel {
+        if ui.diff.open {
+            render_diff_panel(&mut canvas, layout, panel, font, theme, user, ui);
         }
     }
 
@@ -3785,6 +3965,388 @@ pub fn acp_selected_text(
     lines.join("\n")
 }
 
+fn diff_status_color(status: FileChangeStatus, theme: &Theme) -> Rgb {
+    match status {
+        FileChangeStatus::Modified => theme.syntax.path,
+        FileChangeStatus::Added | FileChangeStatus::Untracked => theme.syntax.string_literal,
+        FileChangeStatus::Deleted | FileChangeStatus::Unmerged => theme.danger,
+        FileChangeStatus::Renamed | FileChangeStatus::Copied => theme.syntax.env_var,
+    }
+}
+
+fn render_diff_panel(
+    canvas: &mut Canvas<'_>,
+    layout: &Layout,
+    panel: Rect,
+    font: &mut FontRenderer,
+    theme: &Theme,
+    user: &UserIdentity,
+    ui: &UiState,
+) {
+    // Left divider + panel background
+    let div_active =
+        ui.hovered == HitTarget::ResizeDiffPanel || ui.resizing == Some(ResizeHandle::DiffPanel);
+    canvas.fill_rect(
+        Rect::new(
+            panel.x.saturating_sub(if div_active { 2 } else { 1 }),
+            panel.y,
+            if div_active { 2 } else { 1 },
+            panel.h,
+        ),
+        if div_active { user.accent } else { theme.border },
+    );
+    canvas.fill_rect(panel, theme.bg_sidebar);
+
+    // Header
+    if let Some(hdr) = layout.diff_header_rect() {
+        canvas.fill_rect(hdr, theme.bg_header);
+        canvas.fill_rect(
+            Rect::new(hdr.x, hdr.y + hdr.h.saturating_sub(1), hdr.w, 1),
+            theme.border,
+        );
+
+        let title = if ui.diff.repo_root.is_some() {
+            format!("Git Diff ({})", ui.diff.files.len())
+        } else {
+            "Git Diff".to_string()
+        };
+        let title_max_x = layout
+            .diff_refresh_rect()
+            .map(|r| r.x.saturating_sub(8))
+            .unwrap_or(hdr.x + hdr.w.saturating_sub(32)) as i32;
+        font.draw_text(
+            canvas,
+            (hdr.x + 12) as i32,
+            (hdr.y + 10) as i32,
+            FONT_SIZE_UI,
+            theme.fg_primary,
+            &title,
+            title_max_x,
+        );
+    }
+
+    if let Some(ref_r) = layout.diff_refresh_rect() {
+        let bg = if ui.hovered == HitTarget::DiffRefresh {
+            theme.bg_sidebar_active
+        } else {
+            theme.bg_input
+        };
+        canvas.fill_rect(ref_r, bg);
+        canvas.stroke_rect(ref_r, theme.border);
+        font.draw_text(
+            canvas,
+            (ref_r.x + 8) as i32,
+            (ref_r.y + 4) as i32,
+            FONT_SIZE_SMALL,
+            theme.fg_primary,
+            "Refresh",
+            (ref_r.x + ref_r.w - 4) as i32,
+        );
+    }
+
+    if let Some(close_r) = layout.diff_close_rect() {
+        font.draw_text(
+            canvas,
+            (close_r.x + 6) as i32,
+            (close_r.y + 2) as i32,
+            FONT_SIZE_UI,
+            if ui.hovered == HitTarget::DiffClose {
+                theme.danger
+            } else {
+                theme.fg_muted
+            },
+            "x",
+            (close_r.x + close_r.w) as i32,
+        );
+    }
+
+    let body_top = layout
+        .diff_header_rect()
+        .map(|h| h.y + h.h)
+        .unwrap_or(panel.y);
+
+    // Handle loading / error / empty states
+    if ui.diff.loading_status && ui.diff.files.is_empty() {
+        font.draw_text(
+            canvas,
+            (panel.x + 14) as i32,
+            (body_top + 16) as i32,
+            FONT_SIZE_UI,
+            theme.fg_muted,
+            "Loading git status...",
+            (panel.x + panel.w.saturating_sub(10)) as i32,
+        );
+        return;
+    }
+
+    if let Some(ref err) = ui.diff.error {
+        font.draw_text(
+            canvas,
+            (panel.x + 14) as i32,
+            (body_top + 16) as i32,
+            FONT_SIZE_SMALL,
+            theme.danger,
+            err,
+            (panel.x + panel.w.saturating_sub(10)) as i32,
+        );
+        return;
+    }
+
+    if ui.diff.repo_root.is_none() {
+        font.draw_text(
+            canvas,
+            (panel.x + 14) as i32,
+            (body_top + 16) as i32,
+            FONT_SIZE_UI,
+            theme.fg_muted,
+            "Not a git repository",
+            (panel.x + panel.w.saturating_sub(10)) as i32,
+        );
+        return;
+    }
+
+    if ui.diff.files.is_empty() {
+        font.draw_text(
+            canvas,
+            (panel.x + 14) as i32,
+            (body_top + 16) as i32,
+            FONT_SIZE_UI,
+            theme.fg_muted,
+            "Working tree clean",
+            (panel.x + panel.w.saturating_sub(10)) as i32,
+        );
+        return;
+    }
+
+    // File list section
+    if let Some(list_r) = layout.diff_file_list_rect() {
+        canvas.fill_rect(list_r, theme.bg_sidebar);
+        let visible_rows = (list_r.h.saturating_sub(4) / DIFF_FILE_ROW_HEIGHT) as usize;
+        let max_scroll = ui.diff.files.len().saturating_sub(visible_rows.max(1));
+        let start = ui.diff.file_list_scroll.min(max_scroll);
+
+        for (vis_i, file) in ui
+            .diff
+            .files
+            .iter()
+            .skip(start)
+            .take(visible_rows)
+            .enumerate()
+        {
+            let abs_i = start + vis_i;
+            let Some(row) = layout.diff_file_row_rect(vis_i) else {
+                break;
+            };
+            let selected = ui.diff.selected_index == Some(abs_i);
+            let hovered = ui.hovered == HitTarget::DiffFileRow(abs_i);
+            if selected {
+                canvas.fill_rect(row, theme.bg_sidebar_active);
+                canvas.fill_rect(Rect::new(row.x, row.y, 2, row.h), user.accent);
+            } else if hovered {
+                canvas.fill_rect(row, theme.bg_sidebar_hover);
+            }
+
+            let badge_color = diff_status_color(file.status, theme);
+            font.draw_text(
+                canvas,
+                (row.x + 8) as i32,
+                (row.y + 4) as i32,
+                FONT_SIZE_SMALL,
+                badge_color,
+                file.status.badge(),
+                (row.x + 22) as i32,
+            );
+            font.draw_text(
+                canvas,
+                (row.x + 24) as i32,
+                (row.y + 4) as i32,
+                FONT_SIZE_SMALL,
+                if selected {
+                    theme.fg_primary
+                } else {
+                    theme.fg_muted.lerp(theme.fg_primary, 160)
+                },
+                &file.path,
+                (row.x + row.w.saturating_sub(6)) as i32,
+            );
+        }
+
+        // Bottom border of file list
+        canvas.fill_rect(
+            Rect::new(list_r.x, list_r.y + list_r.h.saturating_sub(1), list_r.w, 1),
+            theme.border,
+        );
+    }
+
+    // Diff content subheader
+    if let Some(chdr) = layout.diff_content_header_rect() {
+        canvas.fill_rect(chdr, theme.bg_header);
+        canvas.fill_rect(
+            Rect::new(chdr.x, chdr.y + chdr.h.saturating_sub(1), chdr.w, 1),
+            theme.border,
+        );
+
+        let del_str = format!("-{}", ui.diff.deletions);
+        let add_str = format!("+{}", ui.diff.additions);
+        let del_w = font.measure_text(&del_str, FONT_SIZE_SMALL);
+        let add_w = font.measure_text(&add_str, FONT_SIZE_SMALL);
+
+        let del_x = chdr.x + chdr.w.saturating_sub(del_w + 10);
+        let add_x = del_x.saturating_sub(add_w + 8);
+
+        font.draw_text(
+            canvas,
+            add_x as i32,
+            (chdr.y + 6) as i32,
+            FONT_SIZE_SMALL,
+            theme.syntax.string_literal,
+            &add_str,
+            del_x.saturating_sub(4) as i32,
+        );
+        font.draw_text(
+            canvas,
+            del_x as i32,
+            (chdr.y + 6) as i32,
+            FONT_SIZE_SMALL,
+            theme.danger,
+            &del_str,
+            (chdr.x + chdr.w.saturating_sub(4)) as i32,
+        );
+
+        if let Some(sel) = ui
+            .diff
+            .selected_index
+            .and_then(|idx| ui.diff.files.get(idx))
+        {
+            let label = if ui.diff.truncated {
+                format!("{} (truncated)", sel.path)
+            } else {
+                sel.path.clone()
+            };
+            font.draw_text(
+                canvas,
+                (chdr.x + 10) as i32,
+                (chdr.y + 6) as i32,
+                FONT_SIZE_SMALL,
+                theme.fg_primary,
+                &label,
+                add_x.saturating_sub(8) as i32,
+            );
+        }
+    }
+
+    // Diff content area
+    if let Some(content_r) = layout.diff_content_rect() {
+        canvas.fill_rect(content_r, theme.bg_terminal);
+
+        if ui.diff.loading_diff {
+            font.draw_text(
+                canvas,
+                (content_r.x + 12) as i32,
+                (content_r.y + 12) as i32,
+                FONT_SIZE_SMALL,
+                theme.fg_muted,
+                "Loading diff...",
+                (content_r.x + content_r.w.saturating_sub(8)) as i32,
+            );
+            return;
+        }
+
+        if ui.diff.diff_lines.is_empty() {
+            font.draw_text(
+                canvas,
+                (content_r.x + 12) as i32,
+                (content_r.y + 12) as i32,
+                FONT_SIZE_SMALL,
+                theme.fg_muted,
+                "No diff content",
+                (content_r.x + content_r.w.saturating_sub(8)) as i32,
+            );
+            return;
+        }
+
+        let line_h = DIFF_LINE_HEIGHT;
+        let visible_lines = (content_r.h / line_h) as usize;
+        let max_scroll = ui.diff.diff_lines.len().saturating_sub(visible_lines.max(1));
+        let start = ui.diff.diff_scroll.min(max_scroll);
+
+        let gutter_w = 70u32.min(content_r.w / 3);
+        let text_x = content_r.x + gutter_w + 6;
+        let max_x = (content_r.x + content_r.w.saturating_sub(4)) as i32;
+
+        // Subtle gutter separator
+        canvas.fill_rect(
+            Rect::new(content_r.x + gutter_w, content_r.y, 1, content_r.h),
+            theme.border.lerp(theme.bg_terminal, 160),
+        );
+
+        for (vis_i, line) in ui
+            .diff
+            .diff_lines
+            .iter()
+            .skip(start)
+            .take(visible_lines)
+            .enumerate()
+        {
+            let y = content_r.y + (vis_i as u32) * line_h;
+            let row_rect = Rect::new(content_r.x, y, content_r.w, line_h);
+
+            let fg = match line.kind {
+                DiffLineKind::Added => {
+                    canvas.fill_rect(
+                        row_rect,
+                        theme.syntax.string_literal.lerp(theme.bg_terminal, 215),
+                    );
+                    theme.syntax.string_literal
+                }
+                DiffLineKind::Removed => {
+                    canvas.fill_rect(row_rect, theme.danger.lerp(theme.bg_terminal, 215));
+                    theme.danger
+                }
+                DiffLineKind::Hunk => {
+                    canvas.fill_rect(row_rect, theme.syntax.env_var.lerp(theme.bg_terminal, 220));
+                    theme.syntax.env_var
+                }
+                DiffLineKind::Header | DiffLineKind::Meta => theme.fg_muted,
+                DiffLineKind::Context => theme.fg_primary,
+            };
+
+            if line.old_lineno.is_some() || line.new_lineno.is_some() {
+                let old_s = line
+                    .old_lineno
+                    .map(|n| format!("{n:>4}"))
+                    .unwrap_or_else(|| "    ".to_string());
+                let new_s = line
+                    .new_lineno
+                    .map(|n| format!("{n:>4}"))
+                    .unwrap_or_else(|| "    ".to_string());
+                let gutter_text = format!("{old_s} {new_s}");
+                font.draw_text(
+                    canvas,
+                    (content_r.x + 4) as i32,
+                    (y + 2) as i32,
+                    FONT_SIZE_SMALL,
+                    theme.fg_muted,
+                    &gutter_text,
+                    (content_r.x + gutter_w.saturating_sub(2)) as i32,
+                );
+            }
+
+            if !line.text.is_empty() && text_x < content_r.x + content_r.w {
+                font.draw_text(
+                    canvas,
+                    text_x as i32,
+                    (y + 2) as i32,
+                    FONT_SIZE_SMALL,
+                    fg,
+                    &line.text,
+                    max_x,
+                );
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_acp_panel(
     canvas: &mut Canvas<'_>,
@@ -4492,15 +5054,59 @@ mod tests {
         assert!(card_r.y + card_r.h <= ctx_r.y);
         assert!(app_r.x + app_r.w <= rej_r.x);
 
-        let custom = Layout::compute_with_sizes(1200, 800, true, 300, true, Some(480));
+        let custom =
+            Layout::compute_with_sizes(1200, 800, true, 300, true, Some(480), false, None);
         assert_eq!(custom.sidebar.w, 300);
         assert_eq!(custom.acp_panel.unwrap().w, 480);
         assert!(custom.sidebar_divider_rect().is_some());
         assert!(custom.acp_divider_rect().is_some());
 
-        let clamped = Layout::compute_with_sizes(1000, 700, true, 900, true, Some(20));
+        let clamped =
+            Layout::compute_with_sizes(1000, 700, true, 900, true, Some(20), false, None);
         assert_eq!(clamped.sidebar.w, 500);
         assert_eq!(clamped.acp_panel.unwrap().w, 220);
+
+        // Diff panel geometry, header toggle hit-test, and mutual exclusion with ACP
+        assert!(closed.diff_panel.is_none());
+        assert_eq!(
+            closed.hit_test(
+                closed.diff_btn.x + 10,
+                closed.diff_btn.y + 5,
+                1,
+                1,
+                false,
+                0,
+                false
+            ),
+            HitTarget::DiffToggle
+        );
+        assert!(closed.passthrough_pill.x + closed.passthrough_pill.w < closed.diff_btn.x);
+        assert!(closed.diff_btn.x + closed.diff_btn.w < closed.acp_btn.x);
+
+        let diff_open =
+            Layout::compute_with_sizes(1200, 800, true, SIDEBAR_WIDTH, false, None, true, None);
+        let dp = diff_open.diff_panel.expect("diff panel should exist when open");
+        assert!(diff_open.acp_panel.is_none());
+        assert_eq!(diff_open.viewport.w + 1 + dp.w, 1200 - SIDEBAR_WIDTH);
+        assert!(diff_open.diff_header_rect().is_some());
+        assert!(diff_open.diff_close_rect().is_some());
+        assert!(diff_open.diff_refresh_rect().is_some());
+        assert!(diff_open.diff_divider_rect().is_some());
+        assert!(diff_open.diff_file_list_rect().is_some());
+        assert!(diff_open.diff_content_header_rect().is_some());
+        assert!(diff_open.diff_content_rect().is_some());
+
+        let diff_custom = Layout::compute_with_sizes(
+            1200,
+            800,
+            true,
+            SIDEBAR_WIDTH,
+            false,
+            None,
+            true,
+            Some(420),
+        );
+        assert_eq!(diff_custom.diff_panel.unwrap().w, 420);
     }
 
     #[test]

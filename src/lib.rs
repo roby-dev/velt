@@ -3,6 +3,7 @@ pub mod builtin;
 pub mod clipboard;
 pub mod complete;
 pub mod config;
+pub mod git_diff;
 pub mod history;
 pub mod input;
 pub mod notify;
