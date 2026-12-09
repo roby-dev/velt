@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use my_warp::acp::{Agent, Chat, DEFAULT_CONTEXT_LINES};
-use my_warp::clipboard::{copy_text, paste_text};
+use my_warp::clipboard::{copy_text, has_only_image, image_thumbnail, paste_text};
 use my_warp::complete::{
     complete_input, is_completing_path, longest_common_prefix, strip_verbatim_prefix,
     CompletionItem, CompletionKind, PathCommandIndex,
@@ -17,7 +17,7 @@ use my_warp::notify::send_desktop_notification;
 use my_warp::plugins::{collect_today_usage, AgentUsage};
 use my_warp::ports::{kill_process, list_listening_ports, ListeningPort};
 use my_warp::session::SessionManager;
-use my_warp::shell::{default_shell, discover_shells, ShellProfile};
+use my_warp::shell::{default_shell, discover_shells, ShellKind, ShellProfile};
 use my_warp::snippets::SnippetStore;
 use my_warp::terminal::{
     detect_link_at_col, open_link_with_editor, open_url_in_browser, DetectedLink, LinkTarget,
@@ -27,8 +27,8 @@ use my_warp::theme::{Theme, UserIdentity};
 use my_warp::ui::{
     acp_caret_at, acp_selected_text, build_app_icon_rgba, discover_system_mono_fonts, render_app,
     scroll_to_bottom_pill_rect, scrollbar_y_to_offset, terminal_scrollbar_rects, FontRenderer,
-    HitTarget, Layout, Rect, ResizeHandle, SettingsField, SystemFont, UiState,
-    DIFF_FILE_ROW_HEIGHT, DIFF_LINE_HEIGHT,
+    HitTarget, ImagePreview, Layout, Rect, ResizeHandle, SettingsField, SystemFont, UiState,
+    DIFF_FILE_ROW_HEIGHT, DIFF_LINE_HEIGHT, IMAGE_PREVIEW_MAX_H, IMAGE_PREVIEW_MAX_W,
 };
 use my_warp::updater::{
     check_latest_release, cleanup_old_binary, download_and_install_update, relaunch_exe,
@@ -557,6 +557,33 @@ impl App {
             }
             self.ui.suggestion_selected = 0;
             self.ui.suggestion_navigated = false;
+        }
+        self.request_redraw();
+    }
+
+    /// Asks the agent in the active session to attach the clipboard image. Agents read the
+    /// OS clipboard themselves, so only the key and Velt's own preview are needed.
+    fn paste_image(&mut self) {
+        let Some(sess) = self.sessions.active_mut() else {
+            return;
+        };
+        if sess.effective_passthrough() {
+            let session_id = sess.id;
+            let to_px = |v: u32| (v as f64 * self.scale_factor).round() as u32;
+            self.ui.image_preview =
+                image_thumbnail(to_px(IMAGE_PREVIEW_MAX_W), to_px(IMAGE_PREVIEW_MAX_H)).map(
+                    |thumbnail| ImagePreview {
+                        session_id,
+                        thumbnail,
+                    },
+                );
+            // Sent last: Windows lets one process open the clipboard at a time, so reading the
+            // thumbnail after the key could make the agent's own read fail.
+            let windows_agent = cfg!(target_os = "windows") && sess.shell.kind != ShellKind::Wsl;
+            let key = encode_image_paste_key(windows_agent, sess.grid.kitty_keyboard_enabled());
+            sess.write_bytes(&key);
+        } else {
+            self.ui.toast = Some("Images can only be pasted into a running agent".to_string());
         }
         self.request_redraw();
     }
@@ -1756,6 +1783,7 @@ impl App {
 
     fn handle_mouse_down(&mut self) {
         self.ui.toast = None;
+        self.ui.image_preview = None;
         let (px, py) = self.cursor_pos;
         let (suggestions, _) = self.current_suggestions();
         let hit = self.hit_test_all(px, py, suggestions.len());
@@ -2718,6 +2746,16 @@ impl App {
             return;
         }
         self.ui.toast = None;
+        // Sending, cancelling or clearing the prompt ends the pasted image preview
+        let ends_prompt = match &event.logical_key {
+            Key::Named(NamedKey::Enter) => !self.modifiers.shift_key(),
+            Key::Named(NamedKey::Escape) => true,
+            Key::Character(s) => self.modifiers.control_key() && s.eq_ignore_ascii_case("c"),
+            _ => false,
+        };
+        if ends_prompt && self.ui.image_preview.take().is_some() {
+            self.request_redraw();
+        }
         // Typing dismisses the header menu; Escape does only that
         if std::mem::take(&mut self.ui.header_menu_open) {
             self.request_redraw();
@@ -3044,7 +3082,9 @@ impl App {
                     return;
                 }
                 Key::Character(s) if s.eq_ignore_ascii_case("v") => {
-                    if let Some(clip) = paste_text() {
+                    if has_only_image() {
+                        self.paste_image();
+                    } else if let Some(clip) = paste_text() {
                         if let Some(sess) = self.sessions.active_mut() {
                             if sess.effective_passthrough() {
                                 let payload = encode_passthrough_paste(
@@ -4129,6 +4169,16 @@ fn encode_passthrough_alt_char(ch: char, shift: bool, kitty_keyboard: bool) -> V
     }
 }
 
+/// Encodes the key CLI agents bind to "paste image from clipboard": `Alt+V` on Windows,
+/// where terminals usually keep `Ctrl+V` for themselves, and `Ctrl+V` elsewhere.
+fn encode_image_paste_key(windows: bool, kitty_keyboard: bool) -> Vec<u8> {
+    if windows {
+        encode_passthrough_alt_char('v', false, kitty_keyboard)
+    } else {
+        vec![0x16]
+    }
+}
+
 /// Returns the Up/Down escape sequence for alt-screen wheel scroll, respecting DECCKM (`?1h`).
 fn alt_screen_scroll_arrow_seq(up: bool, app_cursor_keys: bool) -> &'static [u8] {
     match (up, app_cursor_keys) {
@@ -4351,6 +4401,16 @@ mod tests {
         let input = "before\x1b[201~injected\r\n\x1b[200~after";
         let encoded = encode_passthrough_paste(input, true);
         assert_eq!(encoded, b"\x1b[200~beforeinjected\rafter\x1b[201~");
+    }
+
+    #[test]
+    fn image_paste_sends_the_key_agents_bind_on_each_platform() {
+        // Windows builds of claude, pi and agy bind image paste to Alt+V
+        assert_eq!(encode_image_paste_key(true, false), b"\x1bv");
+        assert_eq!(encode_image_paste_key(true, true), b"\x1b[118;3u");
+        // Everywhere else they bind it to Ctrl+V
+        assert_eq!(encode_image_paste_key(false, false), b"\x16");
+        assert_eq!(encode_image_paste_key(false, true), b"\x16");
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use crate::acp::{parse_markdown, AcpSessionState, Agent, ConnectionState, MdLineKind};
+use crate::clipboard::Thumbnail;
 use crate::complete::{abbreviate_path, CompletionItem, CompletionKind};
 use crate::config::{format_hex_color, parse_hex_color, UserConfig, PRESET_ACCENTS, THEME_PRESETS};
 use crate::git_diff::{ChangedFile, DiffLine, DiffLineKind, FileChangeStatus};
@@ -1331,6 +1332,25 @@ impl<'a> Canvas<'a> {
         self.fill_rect(Rect::new(r.x + r.w.saturating_sub(1), r.y, 1, r.h), color);
     }
 
+    /// Draws opaque `0x00RRGGBB` pixels, stretched to fill the logical rect `r`.
+    pub fn draw_image(&mut self, r: Rect, img_w: u32, img_h: u32, img: &[u32]) {
+        let to_px = |v: u32| ((v as f32) * self.scale).round() as u32;
+        let (x0, y0) = (to_px(r.x), to_px(r.y));
+        let (x1, y1) = (to_px(r.x + r.w), to_px(r.y + r.h));
+        for y in y0..y1.min(self.height) {
+            let sy = (y - y0) as usize * img_h as usize / (y1 - y0) as usize;
+            for x in x0..x1.min(self.width) {
+                let sx = (x - x0) as usize * img_w as usize / (x1 - x0) as usize;
+                let dst = y as usize * self.width as usize + x as usize;
+                if let (Some(dst), Some(&src)) =
+                    (self.pixels.get_mut(dst), img.get(sy * img_w as usize + sx))
+                {
+                    *dst = src;
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn blit_alpha(
         &mut self,
@@ -1559,6 +1579,30 @@ pub enum ResizeHandle {
     DiffPanel,
 }
 
+/// Thumbnail of the last image pasted into a session, shown until the prompt is sent.
+pub struct ImagePreview {
+    pub session_id: usize,
+    pub thumbnail: Thumbnail,
+}
+
+/// Largest logical size of the pasted-image thumbnail.
+pub const IMAGE_PREVIEW_MAX_W: u32 = 240;
+pub const IMAGE_PREVIEW_MAX_H: u32 = 150;
+const IMAGE_PREVIEW_PAD: u32 = 8;
+const IMAGE_PREVIEW_CAPTION_H: u32 = 20;
+const IMAGE_PREVIEW_MIN_W: u32 = 150;
+
+/// Card rect in the top-right corner of `vp` for a thumbnail of `img_w` x `img_h` logical
+/// pixels, or `None` when the pane is too small to show it without hiding the terminal.
+pub fn image_preview_rect(vp: Rect, img_w: u32, img_h: u32) -> Option<Rect> {
+    let w = img_w.max(IMAGE_PREVIEW_MIN_W) + IMAGE_PREVIEW_PAD * 2;
+    let h = img_h + IMAGE_PREVIEW_PAD * 2 + IMAGE_PREVIEW_CAPTION_H;
+    if vp.w < w * 3 / 2 || vp.h < h * 3 / 2 {
+        return None;
+    }
+    Some(Rect::new(vp.x + vp.w - w - 18, vp.y + 8, w, h))
+}
+
 pub struct UiState {
     pub sidebar_visible: bool,
     pub picker_open: bool,
@@ -1571,6 +1615,7 @@ pub struct UiState {
     pub selection_end: Option<(usize, usize)>,
     pub selecting: bool,
     pub toast: Option<String>,
+    pub image_preview: Option<ImagePreview>,
     pub renaming_session: Option<(usize, InputBar)>,
     pub suggestion_selected: usize,
     pub suggestion_navigated: bool,
@@ -1604,6 +1649,7 @@ impl UiState {
             selection_end: None,
             selecting: false,
             toast: None,
+            image_preview: None,
             renaming_session: None,
             suggestion_selected: 0,
             suggestion_navigated: false,
@@ -2483,6 +2529,21 @@ pub fn render_app(
         }
     }
 
+    // Pasted image preview, below the search bar when both are visible
+    if let (Some(preview), Some(active)) = (&ui.image_preview, sessions.active()) {
+        if preview.session_id == active.id && active.effective_passthrough() {
+            let mut vp = match sessions.split_panes() {
+                Some((_, right)) if sessions.active_index() == right => layout.split_viewports().1,
+                Some(_) => layout.split_viewports().0,
+                None => layout.viewport,
+            };
+            if ui.search.open {
+                vp = Rect::new(vp.x, vp.y + 40, vp.w, vp.h.saturating_sub(40));
+            }
+            render_image_preview(&mut canvas, vp, font, theme, user, &preview.thumbnail);
+        }
+    }
+
     // 12. Floating Search bar (Ctrl+F)
     if ui.search.open && !ui.settings.open {
         let r = layout.search_bar_rect();
@@ -2890,6 +2951,39 @@ pub fn terminal_scrollbar_rects(
     let thumb_y = track.y + ((max_travel as u64 * from_top as u64) / scrollback_len as u64) as u32;
     let thumb = Rect::new(track.x, thumb_y, track.w, thumb_h);
     Some((track, thumb))
+}
+
+fn render_image_preview(
+    canvas: &mut Canvas,
+    vp: Rect,
+    font: &mut FontRenderer,
+    theme: &Theme,
+    user: &UserIdentity,
+    thumb: &Thumbnail,
+) {
+    let to_logical = |px: u32| ((px as f32 / canvas.scale()).round() as u32).max(1);
+    let (img_w, img_h) = (to_logical(thumb.width), to_logical(thumb.height));
+    let Some(card) = image_preview_rect(vp, img_w, img_h) else {
+        return;
+    };
+    canvas.fill_rect(card, theme.bg_header);
+    canvas.stroke_rect(card, user.accent);
+    let img = Rect::new(
+        card.x + (card.w - img_w) / 2,
+        card.y + IMAGE_PREVIEW_PAD,
+        img_w,
+        img_h,
+    );
+    canvas.draw_image(img, thumb.width, thumb.height, &thumb.pixels);
+    font.draw_text(
+        canvas,
+        (card.x + IMAGE_PREVIEW_PAD) as i32,
+        (img.y + img.h + 7) as i32,
+        FONT_SIZE_SMALL,
+        theme.fg_muted,
+        &format!("Image {}x{}", thumb.source_width, thumb.source_height),
+        (card.x + card.w - IMAGE_PREVIEW_PAD) as i32,
+    );
 }
 
 /// Computes the floating `"↓ Bottom"` pill rect in the bottom-right corner of `vp`.
@@ -4932,6 +5026,25 @@ pub fn build_app_icon_rgba(accent: Rgb) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_preview_stays_inside_the_pane_and_hides_when_it_would_cover_it() {
+        let vp = Rect::new(300, 50, 800, 600);
+        let card = image_preview_rect(vp, 240, 150).unwrap();
+        assert!(card.x > vp.x + vp.w / 2 && card.x + card.w <= vp.x + vp.w);
+        assert!(card.y >= vp.y && card.y + card.h <= vp.y + vp.h);
+        assert!(image_preview_rect(Rect::new(0, 0, 300, 600), 240, 150).is_none());
+        assert!(image_preview_rect(Rect::new(0, 0, 800, 200), 240, 150).is_none());
+    }
+
+    #[test]
+    fn draw_image_scales_to_physical_pixels_and_clips_at_the_canvas_edge() {
+        let mut pixels = vec![0u32; 6 * 2];
+        let mut canvas = Canvas::new_scaled(&mut pixels, 6, 2, 2.0);
+        canvas.draw_image(Rect::new(1, 0, 4, 1), 2, 1, &[0xAA, 0xBB]);
+        assert_eq!(pixels[..6], [0, 0, 0xAA, 0xAA, 0xAA, 0xAA]);
+        assert_eq!(pixels[6..], pixels[..6]);
+    }
 
     #[test]
     fn layout_and_hit_testing_cover_sidebar_settings_suggestions_and_input() {
