@@ -580,7 +580,8 @@ impl App {
             // Sent last: Windows lets one process open the clipboard at a time, so reading the
             // thumbnail after the key could make the agent's own read fail.
             let windows_agent = cfg!(target_os = "windows") && sess.shell.kind != ShellKind::Wsl;
-            let key = encode_image_paste_key(windows_agent, sess.grid.kitty_keyboard_enabled());
+            let alt_v = windows_agent && image_paste_uses_alt_v(&sess.descendant_programs());
+            let key = encode_image_paste_key(alt_v, sess.grid.kitty_keyboard_enabled());
             sess.write_bytes(&key);
         } else {
             self.ui.toast = Some("Images can only be pasted into a running agent".to_string());
@@ -4169,10 +4170,18 @@ fn encode_passthrough_alt_char(ch: char, shift: bool, kitty_keyboard: bool) -> V
     }
 }
 
-/// Encodes the key CLI agents bind to "paste image from clipboard": `Alt+V` on Windows,
-/// where terminals usually keep `Ctrl+V` for themselves, and `Ctrl+V` elsewhere.
-fn encode_image_paste_key(windows: bool, kitty_keyboard: bool) -> Vec<u8> {
-    if windows {
+/// Tells whether a native Windows agent, found among the shell's `programs`, binds "paste image
+/// from clipboard" to `Alt+V` rather than `Ctrl+V`. claude and pi use `Alt+V`; agy ignores it
+/// under ConPTY and only attaches the image on `Ctrl+V`, which every agent uses outside Windows.
+fn image_paste_uses_alt_v(programs: &[String]) -> bool {
+    !programs
+        .iter()
+        .any(|p| matches!(p.as_str(), "agy" | "agy-cli" | "antigravity"))
+}
+
+/// Encodes the image paste key: `Alt+V` when `alt_v`, `Ctrl+V` otherwise.
+fn encode_image_paste_key(alt_v: bool, kitty_keyboard: bool) -> Vec<u8> {
+    if alt_v {
         encode_passthrough_alt_char('v', false, kitty_keyboard)
     } else {
         vec![0x16]
@@ -4405,7 +4414,12 @@ mod tests {
 
     #[test]
     fn image_paste_sends_the_key_agents_bind_on_each_platform() {
-        // Windows builds of claude, pi and agy bind image paste to Alt+V
+        // Windows builds of claude and pi attach on Alt+V; agy only on Ctrl+V
+        let programs = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert!(image_paste_uses_alt_v(&programs(&["claude"])));
+        assert!(image_paste_uses_alt_v(&programs(&["node", "pi"])));
+        assert!(image_paste_uses_alt_v(&[]));
+        assert!(!image_paste_uses_alt_v(&programs(&["conhost", "agy"])));
         assert_eq!(encode_image_paste_key(true, false), b"\x1bv");
         assert_eq!(encode_image_paste_key(true, true), b"\x1b[118;3u");
         // Everywhere else they bind it to Ctrl+V

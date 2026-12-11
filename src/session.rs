@@ -456,6 +456,67 @@ impl Session {
     pub fn effective_passthrough(&self) -> bool {
         self.input.passthrough || self.grid.is_tui_active()
     }
+
+    /// Lists the programs running under this session's shell (lowercase, without `.exe`), so
+    /// an agent typed straight into the shell is found even if Velt never saw its command.
+    pub fn descendant_programs(&self) -> Vec<String> {
+        #[cfg(windows)]
+        if let Some(pid) = self.child.process_id() {
+            return descendant_names(&windows_process_table(), pid);
+        }
+        Vec::new()
+    }
+}
+
+/// Returns the names of every process descending from `root` in a `(pid, parent_pid, exe)`
+/// table, lowercased and without `.exe`. Each pid is visited once, so stale parent ids that
+/// form a cycle cannot loop.
+fn descendant_names(table: &[(u32, u32, String)], root: u32) -> Vec<String> {
+    let mut seen = std::collections::HashSet::from([root]);
+    let mut queue = vec![root];
+    let mut names = Vec::new();
+    while let Some(parent) = queue.pop() {
+        for (pid, ppid, exe) in table {
+            if *ppid == parent && seen.insert(*pid) {
+                queue.push(*pid);
+                let lower = exe.to_ascii_lowercase();
+                names.push(lower.strip_suffix(".exe").unwrap_or(&lower).to_string());
+            }
+        }
+    }
+    names
+}
+
+/// Snapshots the running processes as `(pid, parent_pid, exe)`.
+#[cfg(windows)]
+fn windows_process_table() -> Vec<(u32, u32, String)> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    let mut table = Vec::new();
+    // SAFETY: the snapshot handle is checked and closed, and each entry is a local buffer with
+    // dwSize set as the API requires.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return table;
+        }
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut ok = Process32FirstW(snapshot, &mut entry) != 0;
+        while ok {
+            let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+            let exe = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            table.push((entry.th32ProcessID, entry.th32ParentProcessID, exe));
+            ok = Process32NextW(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+    }
+    table
 }
 
 /// Detects interactive CLI agents, TUIs, editors, remote shells, and bare REPLs
@@ -1076,6 +1137,29 @@ mod tests {
         assert_eq!(format_duration_compact(Duration::from_millis(42)), "42ms");
         assert_eq!(format_duration_compact(Duration::from_millis(1450)), "1.4s");
         assert_eq!(format_duration_compact(Duration::from_secs(125)), "2m 05s");
+    }
+
+    #[test]
+    fn descendant_names_walks_the_whole_tree_below_the_shell() {
+        let table = vec![
+            (10, 1, "pwsh.exe".to_string()),
+            (20, 10, "AGY.EXE".to_string()),
+            (30, 20, "rg.exe".to_string()),
+            (40, 1, "claude.exe".to_string()),
+            // Stale parent ids pointing back into the tree must not loop
+            (10, 30, "pwsh.exe".to_string()),
+        ];
+        let mut names = descendant_names(&table, 10);
+        names.sort();
+        assert_eq!(names, vec!["agy", "rg"]);
+        assert!(descendant_names(&table, 99).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_table_includes_this_test_process() {
+        let me = std::process::id();
+        assert!(windows_process_table().iter().any(|(pid, _, _)| *pid == me));
     }
 
     #[test]
