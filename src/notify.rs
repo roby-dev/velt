@@ -186,6 +186,72 @@ pub fn activate_window(pid: u32) -> bool {
     }
 }
 
+/// Accent of the icon embedded in `velt.exe` (see `build.rs`), so toasts carry the same icon.
+const ICON_ACCENT: crate::theme::Rgb = crate::theme::Rgb::new(0xA8, 0x8B, 0xD6);
+
+/// The app icon as a PNG, which Windows needs on disk to show it on toasts.
+pub fn notification_icon_png() -> Vec<u8> {
+    encode_png_rgba(32, 32, &crate::ui::build_app_icon_rgba(ICON_ACCENT))
+}
+
+/// Encodes 8-bit RGBA pixels as a PNG with stored (uncompressed) deflate blocks.
+pub fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    let mut raw = Vec::with_capacity(rgba.len() + height as usize);
+    for row in rgba.chunks(width as usize * 4) {
+        raw.push(0);
+        raw.extend_from_slice(row);
+    }
+    let mut zlib = vec![0x78, 0x01];
+    let mut blocks = raw.chunks(u16::MAX as usize).peekable();
+    if blocks.peek().is_none() {
+        zlib.extend_from_slice(&[1, 0, 0, 0xFF, 0xFF]);
+    }
+    while let Some(block) = blocks.next() {
+        let len = block.len() as u16;
+        zlib.push(u8::from(blocks.peek().is_none()));
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(block);
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    for (kind, body) in [(b"IHDR", &ihdr[..]), (b"IDAT", &zlib[..]), (b"IEND", &[][..])] {
+        png.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        let start = png.len();
+        png.extend_from_slice(kind);
+        png.extend_from_slice(body);
+        let crc = crc32(&png[start..]);
+        png.extend_from_slice(&crc.to_be_bytes());
+    }
+    png
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+
+fn adler32(bytes: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in bytes {
+        a = (a + u32::from(byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    (b << 16) | a
+}
+
 /// Escapes XML special characters for Windows ToastNotification payloads.
 pub fn escape_xml(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -245,6 +311,20 @@ fn send_os_notification(title: &str, body: &str, _session_id: Option<usize>) {
         .output();
 }
 
+/// AppUserModelID toasts are sent under. Windows caches its name and icon the first time it is
+/// used, so it is only changed together with a new id (the plain `Velt` id was cached iconless).
+#[cfg(target_os = "windows")]
+const WINDOWS_APP_ID: &str = "com.robydev.velt";
+
+/// Writes the toast icon next to Velt's config, where the registered app id points at it.
+#[cfg(target_os = "windows")]
+fn write_notification_icon() -> Option<PathBuf> {
+    let path = crate::config::default_config_path()?.parent()?.join("notification-icon.png");
+    std::fs::create_dir_all(path.parent()?).ok()?;
+    std::fs::write(&path, notification_icon_png()).ok()?;
+    Some(path)
+}
+
 #[cfg(target_os = "windows")]
 fn send_os_notification(title: &str, body: &str, session_id: Option<usize>) {
     use std::os::windows::process::CommandExt;
@@ -253,9 +333,11 @@ fn send_os_notification(title: &str, body: &str, session_id: Option<usize>) {
     let xml_body = escape_xml(body);
     let script = r#"
 $ErrorActionPreference = 'SilentlyContinue'
-$key = 'HKCU:\Software\Classes\AppUserModelId\Velt'
+Remove-Item -Path 'HKCU:\Software\Classes\AppUserModelId\Velt' -Recurse
+$key = "HKCU:\Software\Classes\AppUserModelId\$($env:VELT_APP_ID)"
 if (-not (Test-Path $key)) { New-Item -Path $key -Force | Out-Null }
 Set-ItemProperty -Path $key -Name DisplayName -Value 'Velt'
+if ($env:VELT_ICON) { Set-ItemProperty -Path $key -Name IconUri -Value $env:VELT_ICON }
 $launch = ''
 if ($env:VELT_EXE) {
     $proto = 'HKCU:\Software\Classes\velt-activate'
@@ -270,10 +352,12 @@ if ($env:VELT_EXE) {
 $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
 $xml.LoadXml("<toast$launch><visual><binding template='ToastGeneric'><text>$($env:VELT_NOTIFY_TITLE)</text><text>$($env:VELT_NOTIFY_BODY)</text></binding></visual></toast>")
 $toast = New-Object Windows.UI.Notifications.ToastNotification $xml
-[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Velt').Show($toast)
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($env:VELT_APP_ID).Show($toast)
 "#;
     let _ = Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
+        .env("VELT_APP_ID", WINDOWS_APP_ID)
+        .env("VELT_ICON", write_notification_icon().map(|p| p.display().to_string()).unwrap_or_default())
         .env("VELT_NOTIFY_TITLE", xml_title)
         .env("VELT_NOTIFY_BODY", xml_body)
         .env("VELT_EXE", std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default())
@@ -290,6 +374,64 @@ fn send_os_notification(title: &str, body: &str, _session_id: Option<usize>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn chunk<'a>(png: &'a [u8], kind: &[u8; 4]) -> &'a [u8] {
+        let mut at = 8;
+        while at + 8 <= png.len() {
+            let len = u32::from_be_bytes(png[at..at + 4].try_into().unwrap()) as usize;
+            let body = &png[at + 8..at + 8 + len];
+            let crc = u32::from_be_bytes(png[at + 8 + len..at + 12 + len].try_into().unwrap());
+            assert_eq!(crc, crc32(&png[at + 4..at + 8 + len]), "chunk crc");
+            if &png[at + 4..at + 8] == kind {
+                return body;
+            }
+            at += 12 + len;
+        }
+        panic!("missing chunk");
+    }
+
+    #[test]
+    fn crc32_matches_the_png_reference_value() {
+        assert_eq!(crc32(b"IEND"), 0xAE42_6082);
+    }
+
+    #[test]
+    fn encode_png_writes_a_valid_rgba_image() {
+        let rgba: Vec<u8> = (0..2 * 3 * 4).map(|i| i as u8).collect();
+        let png = encode_png_rgba(2, 3, &rgba);
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(chunk(&png, b"IHDR"), &[0, 0, 0, 2, 0, 0, 0, 3, 8, 6, 0, 0, 0]);
+        assert!(chunk(&png, b"IEND").is_empty());
+
+        // Undo the zlib stream of stored blocks and check every row is filter 0 + its pixels
+        let idat = chunk(&png, b"IDAT");
+        assert_eq!(&idat[..2], &[0x78, 0x01]);
+        let mut raw = Vec::new();
+        let mut at = 2;
+        loop {
+            let last = idat[at] & 1 == 1;
+            let len = u16::from_le_bytes([idat[at + 1], idat[at + 2]]) as usize;
+            raw.extend_from_slice(&idat[at + 5..at + 5 + len]);
+            at += 5 + len;
+            if last {
+                break;
+            }
+        }
+        let adler = u32::from_be_bytes(idat[at..at + 4].try_into().unwrap());
+        let mut expected = Vec::new();
+        for row in rgba.chunks(2 * 4) {
+            expected.push(0);
+            expected.extend_from_slice(row);
+        }
+        assert_eq!(raw, expected);
+        assert_eq!(adler, adler32(&expected));
+    }
+
+    #[test]
+    fn notification_icon_is_a_32px_png() {
+        let png = notification_icon_png();
+        assert_eq!(&chunk(&png, b"IHDR")[..8], &[0, 0, 0, 32, 0, 0, 0, 32]);
+    }
 
     #[test]
     fn activation_uri_round_trips_pid_and_session() {
