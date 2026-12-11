@@ -497,6 +497,25 @@ impl Session {
         Vec::new()
     }
 
+    /// Queues a desktop notification that this session's agent finished its turn. It shares the
+    /// bell's 3-second spacing, so an agent that also rings the bell does not notify twice.
+    fn notify_agent_waiting(&mut self, now: Instant) {
+        let Some(agent) = self.agent.agent() else {
+            return;
+        };
+        if self
+            .last_notify_at
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(3))
+        {
+            return;
+        }
+        self.last_notify_at = Some(now);
+        self.pending_notifications.push(crate::notify::DesktopNotification {
+            title: format!("Velt — {}", self.title),
+            body: format!("{agent} finished and is waiting for you"),
+        });
+    }
+
     /// The last command Velt launched. Its block may already look finished, because an agent's
     /// own `>` prompt fools the prompt heuristic, so callers pair it with the live processes.
     fn running_command(&self) -> Option<&str> {
@@ -1062,7 +1081,7 @@ impl SessionManager {
                 #[cfg(not(windows))]
                 let programs: Vec<String> = Vec::new();
                 let agent = detect_agent(&programs, sess.running_command());
-                sess.agent.set_agent(agent);
+                sess.agent.set_agent(agent, now);
             }
         }
         let on_screen = |idx: usize| match self.split_pair {
@@ -1074,6 +1093,9 @@ impl SessionManager {
         for (idx, sess) in self.sessions.iter_mut().enumerate() {
             changed |= sess.agent.tick(now, window_focused && on_screen(idx));
             working |= sess.agent.activity() == Some(AgentActivity::Working);
+            if sess.agent.take_finished_turn() {
+                sess.notify_agent_waiting(now);
+            }
         }
         (changed, working)
     }

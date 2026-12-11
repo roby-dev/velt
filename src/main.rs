@@ -3595,6 +3595,9 @@ impl ApplicationHandler<()> for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
         let (changed, working) = self.sessions.tick_agents(now, self.window_focused);
+        if changed {
+            self.dispatch_pending_notifications();
+        }
         // A working agent's dot pulses; redraw only when the pulse flips, since every redraw
         // comes back through here
         let pulse = working && agent_pulse_on(now);

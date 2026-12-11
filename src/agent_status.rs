@@ -12,6 +12,8 @@ pub const ECHO_WINDOW: Duration = Duration::from_millis(500);
 pub const QUIET_GAP: Duration = Duration::from_millis(1500);
 /// A burst must last this long to count as work, so a lone redraw does not flash "working".
 pub const MIN_BURST: Duration = Duration::from_millis(800);
+/// Work that starts this soon after the agent appears is its startup animation, not a turn.
+pub const STARTUP_GRACE: Duration = Duration::from_secs(5);
 
 /// What the agent in a session is doing, as shown in the sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,11 +41,13 @@ pub fn agent_name(program: &str) -> Option<&'static str> {
 #[derive(Debug, Default)]
 pub struct AgentTracker {
     agent: Option<&'static str>,
+    agent_since: Option<Instant>,
     last_input: Option<Instant>,
     burst_start: Option<Instant>,
     last_output: Option<Instant>,
     working: bool,
     needs_you: bool,
+    finished_turn: bool,
 }
 
 impl AgentTracker {
@@ -63,16 +67,24 @@ impl AgentTracker {
         })
     }
 
-    /// Sets the detected agent; losing it (the agent exited) clears every state.
-    pub fn set_agent(&mut self, agent: Option<&'static str>) {
+    /// Sets the agent detected at `now`; losing it (the agent exited) clears every state.
+    pub fn set_agent(&mut self, agent: Option<&'static str>, now: Instant) {
         if agent.is_none() {
             *self = Self {
                 last_input: self.last_input,
                 ..Self::default()
             };
-        } else {
-            self.agent = agent;
+            return;
         }
+        if self.agent.is_none() {
+            self.agent_since = Some(now);
+        }
+        self.agent = agent;
+    }
+
+    /// Returns `true` once after the agent finished a turn while the user looked elsewhere.
+    pub fn take_finished_turn(&mut self) -> bool {
+        std::mem::take(&mut self.finished_turn)
     }
 
     pub fn on_input(&mut self, now: Instant) {
@@ -107,8 +119,13 @@ impl AgentTracker {
             _ => false,
         };
         let working = self.agent.is_some() && in_burst && long_enough;
-        if self.working && !working && !viewed {
+        let startup = match (self.agent_since, self.burst_start) {
+            (Some(since), Some(start)) => start.saturating_duration_since(since) < STARTUP_GRACE,
+            _ => false,
+        };
+        if self.working && !working && !viewed && !startup {
             self.needs_you = true;
+            self.finished_turn = true;
         }
         self.working = working;
         if viewed || working {
@@ -153,7 +170,7 @@ mod tests {
     fn sustained_output_is_working_and_silence_is_idle() {
         let t0 = Instant::now();
         let mut t = AgentTracker::default();
-        t.set_agent(Some("agy"));
+        t.set_agent(Some("agy"), t0);
         t.tick(t0, true);
         assert_eq!(t.activity(), Some(AgentActivity::Idle));
 
@@ -172,7 +189,7 @@ mod tests {
     fn a_lone_redraw_does_not_count_as_work() {
         let t0 = Instant::now();
         let mut t = AgentTracker::default();
-        t.set_agent(Some("claude"));
+        t.set_agent(Some("claude"), t0);
         t.on_output(ms(t0, 1000));
         assert!(!t.tick(ms(t0, 1100), true));
         assert_eq!(t.activity(), Some(AgentActivity::Idle));
@@ -182,7 +199,7 @@ mod tests {
     fn echo_of_typing_does_not_count_as_work() {
         let t0 = Instant::now();
         let mut t = AgentTracker::default();
-        t.set_agent(Some("claude"));
+        t.set_agent(Some("claude"), t0);
         let mut at = 0;
         while at <= 3000 {
             t.on_input(ms(t0, at));
@@ -197,17 +214,17 @@ mod tests {
     fn finishing_while_unviewed_needs_you_until_viewed() {
         let t0 = Instant::now();
         let mut t = AgentTracker::default();
-        t.set_agent(Some("pi"));
-        stream(&mut t, t0, 0, 2000);
-        t.tick(ms(t0, 2000), false);
+        t.set_agent(Some("pi"), t0);
+        stream(&mut t, t0, 6000, 8000);
+        t.tick(ms(t0, 8000), false);
         assert_eq!(t.activity(), Some(AgentActivity::Working));
 
-        t.tick(ms(t0, 4000), false);
+        t.tick(ms(t0, 10000), false);
         assert_eq!(t.activity(), Some(AgentActivity::NeedsYou));
-        t.tick(ms(t0, 6000), false);
+        t.tick(ms(t0, 12000), false);
         assert_eq!(t.activity(), Some(AgentActivity::NeedsYou));
 
-        assert!(t.tick(ms(t0, 6100), true));
+        assert!(t.tick(ms(t0, 12100), true));
         assert_eq!(t.activity(), Some(AgentActivity::Idle));
     }
 
@@ -215,7 +232,7 @@ mod tests {
     fn finishing_while_viewed_is_just_idle() {
         let t0 = Instant::now();
         let mut t = AgentTracker::default();
-        t.set_agent(Some("claude"));
+        t.set_agent(Some("claude"), t0);
         stream(&mut t, t0, 0, 2000);
         t.tick(ms(t0, 2000), true);
         t.tick(ms(t0, 4000), true);
@@ -226,12 +243,51 @@ mod tests {
     fn agent_exit_clears_state() {
         let t0 = Instant::now();
         let mut t = AgentTracker::default();
-        t.set_agent(Some("claude"));
+        t.set_agent(Some("claude"), t0);
         stream(&mut t, t0, 0, 2000);
         t.tick(ms(t0, 2000), false);
-        t.set_agent(None);
+        t.set_agent(None, ms(t0, 2100));
         assert_eq!(t.activity(), None);
         assert!(!t.needs_ticks());
+    }
+
+    #[test]
+    fn an_unviewed_finished_turn_is_reported_once() {
+        let t0 = Instant::now();
+        let mut t = AgentTracker::default();
+        t.set_agent(Some("claude"), ms(t0, 0));
+        stream(&mut t, t0, 6000, 8000);
+        t.tick(ms(t0, 8000), false);
+        assert!(!t.take_finished_turn(), "still working");
+        t.tick(ms(t0, 10000), false);
+        assert!(t.take_finished_turn());
+        assert!(!t.take_finished_turn(), "reported only once");
+        t.tick(ms(t0, 12000), false);
+        assert!(!t.take_finished_turn());
+    }
+
+    #[test]
+    fn a_viewed_finished_turn_is_not_reported() {
+        let t0 = Instant::now();
+        let mut t = AgentTracker::default();
+        t.set_agent(Some("claude"), ms(t0, 0));
+        stream(&mut t, t0, 6000, 8000);
+        t.tick(ms(t0, 8000), true);
+        t.tick(ms(t0, 10000), true);
+        assert!(!t.take_finished_turn());
+    }
+
+    #[test]
+    fn startup_animation_does_not_need_you() {
+        // agy animates its sign-in for about two seconds right after it starts
+        let t0 = Instant::now();
+        let mut t = AgentTracker::default();
+        t.set_agent(Some("agy"), ms(t0, 0));
+        stream(&mut t, t0, 500, 2500);
+        t.tick(ms(t0, 2500), false);
+        t.tick(ms(t0, 4500), false);
+        assert_eq!(t.activity(), Some(AgentActivity::Idle));
+        assert!(!t.take_finished_turn());
     }
 
     #[test]

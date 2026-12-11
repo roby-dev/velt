@@ -109,6 +109,9 @@ fn send_os_notification(title: &str, body: &str) {
     let xml_body = escape_xml(body);
     let script = r#"
 $ErrorActionPreference = 'SilentlyContinue'
+$key = 'HKCU:\Software\Classes\AppUserModelId\Velt'
+if (-not (Test-Path $key)) { New-Item -Path $key -Force | Out-Null }
+Set-ItemProperty -Path $key -Name DisplayName -Value 'Velt'
 [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
 [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
 $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
