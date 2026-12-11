@@ -4362,6 +4362,17 @@ fn resolve_scroll_action(
 }
 
 fn main() {
+    // A clicked toast opens `velt-activate:<pid>`, whose handler runs `velt.exe --activate <uri>`
+    #[cfg(windows)]
+    {
+        let args: Vec<String> = std::env::args().collect();
+        if args.get(1).map(String::as_str) == Some(my_warp::notify::ACTIVATE_FLAG) {
+            if let Some(pid) = args.get(2).and_then(|uri| my_warp::notify::parse_activation_pid(uri)) {
+                my_warp::notify::activate_window(pid);
+            }
+            return;
+        }
+    }
     let event_loop = EventLoop::<()>::with_user_event()
         .build()
         .expect("failed to build event loop");
