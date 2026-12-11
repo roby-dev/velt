@@ -63,6 +63,9 @@ pub struct Session {
     last_was_builtin: bool,
     shell_reports_cwd: bool,
     command_finished: bool,
+    /// Passthrough was turned on because Velt launched an interactive command, so the shell
+    /// prompt that follows its exit hands the keyboard back to Velt Input.
+    auto_passthrough: bool,
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
     child: Box<dyn Child + Send + Sync>,
@@ -196,6 +199,7 @@ impl Session {
             last_was_builtin: false,
             shell_reports_cwd: false,
             command_finished: false,
+            auto_passthrough: false,
             master: pair.master,
             writer,
             child,
@@ -220,6 +224,7 @@ impl Session {
                         self.apply_reported_cwd(reported);
                         // The shell reports its cwd each time it draws a prompt
                         self.command_finished = true;
+                        self.release_auto_passthrough_at_prompt();
                     }
                     if self.grid.take_screen_cleared() {
                         // `cls` / `clear` wiped every line the blocks were anchored to
@@ -274,6 +279,7 @@ impl Session {
         // When a TUI/agent exits alternate screen back to the normal shell, restore Velt Input automatically.
         if was_alt && !self.grid.is_alt_screen() {
             self.input.passthrough = false;
+            self.auto_passthrough = false;
             self.command_finished = true;
         }
         // Finalize active block's elapsed duration once the shell prompt reappears
@@ -391,6 +397,7 @@ impl Session {
         }
         if is_interactive_command(cmd) {
             self.input.passthrough = true;
+            self.auto_passthrough = true;
         }
         let mut line = String::with_capacity(cmd.len() + 1);
         line.push_str(cmd);
@@ -455,6 +462,18 @@ impl Session {
 
     pub fn effective_passthrough(&self) -> bool {
         self.input.passthrough || self.grid.is_tui_active()
+    }
+
+    /// Returns to Velt Input when the prompt is back after a command Velt launched in
+    /// passthrough. Agents like claude or agy draw inline, so leaving the alternate screen never
+    /// signals their exit. Programs still running under the shell (an `ssh` whose remote prompt
+    /// reports its cwd, or an agent still starting) keep passthrough on.
+    fn release_auto_passthrough_at_prompt(&mut self) {
+        if !self.auto_passthrough || !cfg!(windows) || !self.descendant_programs().is_empty() {
+            return;
+        }
+        self.auto_passthrough = false;
+        self.input.passthrough = false;
     }
 
     /// Lists the programs running under this session's shell (lowercase, without `.exe`), so
@@ -1076,6 +1095,50 @@ mod tests {
 
         drop(s);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn inline_agent_exit_returns_to_velt_input_but_manual_passthrough_stays() {
+        let shells = discover_shells();
+        let Some(ps) = shells
+            .iter()
+            .find(|s| matches!(s.kind, crate::shell::ShellKind::PowerShell7 | crate::shell::ShellKind::WindowsPowerShell))
+            .cloned()
+        else {
+            return;
+        };
+        let mut s = Session::spawn_with_state(
+            0, ps, 100, 30, Rgb::new(220, 220, 220), Rgb::new(0, 0, 0), None, None, None, None,
+        )
+        .expect("spawn powershell");
+        let wait_until = |s: &mut Session, done: &dyn Fn(&Session) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while Instant::now() < deadline {
+                s.poll_output();
+                if done(s) {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            false
+        };
+        assert!(wait_until(&mut s, &|s| s.shell_reports_cwd), "initial prompt");
+
+        // An interactive program that never uses the alternate screen, like claude or agy
+        s.submit_command("more $env:WINDIR\\win.ini", Rgb::new(255, 255, 255));
+        assert!(s.input.passthrough);
+        assert!(
+            wait_until(&mut s, &|s| !s.input.passthrough),
+            "the shell prompt after the program exits must return to Velt Input"
+        );
+
+        // Passthrough turned on by hand at the prompt survives the next prompt
+        s.input.passthrough = true;
+        s.command_finished = false;
+        s.write_bytes(b"\r");
+        assert!(wait_until(&mut s, &|s| s.command_finished), "next prompt");
+        assert!(s.input.passthrough);
     }
 
     #[cfg(target_os = "windows")]
