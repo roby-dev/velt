@@ -1,3 +1,4 @@
+use crate::agent_status::{agent_name, AgentActivity, AgentTracker};
 use crate::builtin::try_run_builtin;
 use crate::complete::{detect_git_branch, maybe_update_cwd, strip_verbatim_prefix};
 use crate::config::PRESET_ACCENTS;
@@ -66,6 +67,8 @@ pub struct Session {
     /// Passthrough was turned on because Velt launched an interactive command, so the shell
     /// prompt that follows its exit hands the keyboard back to Velt Input.
     auto_passthrough: bool,
+    /// What the CLI agent running in this session is doing, for the sidebar.
+    pub agent: AgentTracker,
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
     child: Box<dyn Child + Send + Sync>,
@@ -200,6 +203,7 @@ impl Session {
             shell_reports_cwd: false,
             command_finished: false,
             auto_passthrough: false,
+            agent: AgentTracker::default(),
             master: pair.master,
             writer,
             child,
@@ -216,9 +220,10 @@ impl Session {
         loop {
             match self.rx.try_recv() {
                 Ok(chunk) => {
+                    self.agent.on_output(Instant::now());
                     self.grid.feed(&chunk);
                     for resp in self.grid.take_responses() {
-                        self.write_bytes(&resp);
+                        self.write_raw(&resp);
                     }
                     if let Some(reported) = self.grid.take_reported_cwd() {
                         self.apply_reported_cwd(reported);
@@ -329,8 +334,14 @@ impl Session {
         }
     }
 
-    /// Writes raw bytes to the PTY stdin.
+    /// Writes what the user typed, pasted or clicked to the PTY stdin.
     pub fn write_bytes(&mut self, data: &[u8]) {
+        self.agent.on_input(Instant::now());
+        self.write_raw(data);
+    }
+
+    /// Writes bytes to the PTY stdin without counting them as user input (terminal replies).
+    fn write_raw(&mut self, data: &[u8]) {
         if !self.alive {
             return;
         }
@@ -485,6 +496,12 @@ impl Session {
         }
         Vec::new()
     }
+
+    /// The last command Velt launched. Its block may already look finished, because an agent's
+    /// own `>` prompt fools the prompt heuristic, so callers pair it with the live processes.
+    fn running_command(&self) -> Option<&str> {
+        self.blocks.last().map(|b| b.command.as_str())
+    }
 }
 
 /// Returns the names of every process descending from `root` in a `(pid, parent_pid, exe)`
@@ -538,14 +555,10 @@ fn windows_process_table() -> Vec<(u32, u32, String)> {
     table
 }
 
-/// Detects interactive CLI agents, TUIs, editors, remote shells, and bare REPLs
-/// so Passthrough mode activates automatically when they are launched.
-pub fn is_interactive_command(raw_cmd: &str) -> bool {
+/// Splits the final command of a chained invocation (e.g. `cd app && agy`) into its lowercase
+/// program name, without directory or Windows script extension, and its arguments.
+fn last_command_parts(raw_cmd: &str) -> Option<(String, Vec<&str>)> {
     let trimmed = raw_cmd.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    // Check the final command in chained invocations (e.g. `cd app && agy` or `cd app; agy`)
     let last_segment = trimmed
         .rsplit("&&")
         .next()
@@ -557,20 +570,8 @@ pub fn is_interactive_command(raw_cmd: &str) -> bool {
         .trim_start_matches('&')
         .trim();
 
-    let parts: Vec<&str> = last_segment.split_whitespace().collect();
-    let Some(&first) = parts.first() else {
-        return false;
-    };
-    let rest = &parts[1..];
-
-    // Help/version invocations exit immediately; don't switch to passthrough.
-    if rest
-        .iter()
-        .any(|a| matches!(*a, "--help" | "-h" | "--version" | "-v" | "-V" | "help" | "version"))
-    {
-        return false;
-    }
-
+    let mut parts = last_segment.split_whitespace();
+    let first = parts.next()?;
     let bin = first
         .trim_matches(['"', '\''])
         .rsplit(['/', '\\'])
@@ -581,6 +582,37 @@ pub fn is_interactive_command(raw_cmd: &str) -> bool {
         .trim_end_matches(".bat")
         .trim_end_matches(".ps1")
         .to_ascii_lowercase();
+    Some((bin, parts.collect()))
+}
+
+/// Names the CLI agent running under a shell: a native agent by its own process, or a script
+/// agent (run by `node`, so invisible by process name) by the command Velt launched it with.
+/// Nothing running under the shell means no agent, whatever command was typed last.
+fn detect_agent(programs: &[String], running_cmd: Option<&str>) -> Option<&'static str> {
+    if let Some(agent) = programs.iter().find_map(|p| agent_name(p)) {
+        return Some(agent);
+    }
+    if programs.is_empty() {
+        return None;
+    }
+    let (bin, _) = last_command_parts(running_cmd?)?;
+    agent_name(&bin)
+}
+
+/// Detects interactive CLI agents, TUIs, editors, remote shells, and bare REPLs
+/// so Passthrough mode activates automatically when they are launched.
+pub fn is_interactive_command(raw_cmd: &str) -> bool {
+    let Some((bin, rest)) = last_command_parts(raw_cmd) else {
+        return false;
+    };
+
+    // Help/version invocations exit immediately; don't switch to passthrough.
+    if rest
+        .iter()
+        .any(|a| matches!(*a, "--help" | "-h" | "--version" | "-v" | "-V" | "help" | "version"))
+    {
+        return false;
+    }
 
     // Always-interactive AI agents, TUIs, editors, and remote shells
     if matches!(
@@ -660,7 +692,11 @@ pub struct SessionManager {
     default_fg: Rgb,
     default_bg: Rgb,
     wakeup: Option<WakeupFn>,
+    last_agent_scan: Option<Instant>,
 }
+
+/// How often the process tree is rescanned to find agents.
+pub const AGENT_SCAN_INTERVAL: Duration = Duration::from_millis(1000);
 
 impl SessionManager {
     pub fn new(
@@ -674,6 +710,7 @@ impl SessionManager {
             sessions: Vec::new(),
             active: 0,
             split_pair: None,
+            last_agent_scan: None,
             next_id: 1,
             cols: cols.max(2),
             rows: rows.max(2),
@@ -997,6 +1034,50 @@ impl SessionManager {
         any
     }
 
+    /// Whether any session may be running an agent, so the event loop keeps ticking agent status.
+    pub fn needs_agent_ticks(&self) -> bool {
+        self.sessions
+            .iter()
+            .any(|s| s.agent.needs_ticks() || s.effective_passthrough())
+    }
+
+    /// Updates every session's agent status at `now`. Processes are rescanned at most once per
+    /// [`AGENT_SCAN_INTERVAL`]. A session counts as viewed when it is on screen and the window
+    /// has focus. Returns whether any status changed and whether any agent is working.
+    pub fn tick_agents(&mut self, now: Instant, window_focused: bool) -> (bool, bool) {
+        let scan_due = self
+            .last_agent_scan
+            .is_none_or(|t| now.saturating_duration_since(t) >= AGENT_SCAN_INTERVAL);
+        if scan_due && self.needs_agent_ticks() {
+            self.last_agent_scan = Some(now);
+            #[cfg(windows)]
+            let table = windows_process_table();
+            for sess in &mut self.sessions {
+                #[cfg(windows)]
+                let programs = sess
+                    .child
+                    .process_id()
+                    .map(|pid| descendant_names(&table, pid))
+                    .unwrap_or_default();
+                #[cfg(not(windows))]
+                let programs: Vec<String> = Vec::new();
+                let agent = detect_agent(&programs, sess.running_command());
+                sess.agent.set_agent(agent);
+            }
+        }
+        let on_screen = |idx: usize| match self.split_pair {
+            Some((l, r)) => idx == l || idx == r,
+            None => idx == self.active,
+        };
+        let mut changed = false;
+        let mut working = false;
+        for (idx, sess) in self.sessions.iter_mut().enumerate() {
+            changed |= sess.agent.tick(now, window_focused && on_screen(idx));
+            working |= sess.agent.activity() == Some(AgentActivity::Working);
+        }
+        (changed, working)
+    }
+
     /// Drains all pending desktop notifications across every open session.
     pub fn take_notifications(&mut self) -> Vec<crate::notify::DesktopNotification> {
         let mut out = Vec::new();
@@ -1216,6 +1297,18 @@ mod tests {
         names.sort();
         assert_eq!(names, vec!["agy", "rg"]);
         assert!(descendant_names(&table, 99).is_empty());
+    }
+
+    #[test]
+    fn detects_the_agent_from_processes_or_the_command_that_started_them() {
+        let names = |v: &[&str]| v.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        // A native agent is found by its process, however it was launched
+        assert_eq!(detect_agent(&names(&["agy", "rg"]), None), Some("agy"));
+        // Script agents run as node: the command Velt launched names them
+        assert_eq!(detect_agent(&names(&["cmd", "node"]), Some("cd app && pi")), Some("pi"));
+        // Nothing running under the shell means the command already ended
+        assert_eq!(detect_agent(&[], Some("claude")), None);
+        assert_eq!(detect_agent(&names(&["git"]), Some("git log")), None);
     }
 
     #[cfg(windows)]

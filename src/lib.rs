@@ -1,4 +1,5 @@
 pub mod acp;
+pub mod agent_status;
 pub mod builtin;
 pub mod clipboard;
 pub mod complete;

@@ -21,7 +21,7 @@ Ultra-low-RAM, cross-platform (Windows & macOS) Rust terminal emulator with a cu
 - **Live Context Bar (CWD + Git Branch)**: displays your active folder and current Git branch in the header by reading `.git/HEAD` directly (0ms, zero subprocesses).
 - **Command Palette & Local Snippets (`Ctrl+K`)**: filter, save (`name = command`), delete, insert (`Enter`), or run (`Shift+Enter`) reusable command workflows stored locally in `snippets.tsv`.
 - **Split Panes (`Ctrl+Shift+D`)**: run two terminal sessions side-by-side in the same window; click either pane to focus.
-- **Session Rename & Activity Badges**: double-click any session in the sidebar (or press `F2`) to rename it inline, with a green dot for unread background output and a red dot when a process exits.
+- **Session Rename & Activity Badges**: double-click any session in the sidebar (or press `F2`) to rename it inline, with a green dot for unread background output and a red dot when a process exits. When a CLI agent (`claude`, `agy`, `codex`, `pi`, etc.) runs in a session (Windows), its dot shows what it is doing: pulsing while it works, gold when it finished a turn while you were looking elsewhere, and hollow while it waits idle.
 - **Collapsible Sidebar (`Ctrl+B`)**: hide or show the sidebar anytime to reclaim full terminal width for Split Panes and CLI agents.
 - **Fuzzy History Search (`Ctrl+R`)**: interactive multi-token search over your persisted local command history (`Enter` to run immediately, `Tab` to edit).
 - **Local Listening Ports Panel (`Ctrl+Shift+O`)**: open **Ports** from the header `...` menu to view local TCP ports in `LISTENING` state (process + PID), open `http://localhost:<port>` in your browser, or kill a stuck process in 1 click.

@@ -25,7 +25,7 @@ use my_warp::terminal::{
 };
 use my_warp::theme::{Theme, UserIdentity};
 use my_warp::ui::{
-    acp_caret_at, acp_selected_text, build_app_icon_rgba, discover_system_mono_fonts, render_app,
+    acp_caret_at, acp_selected_text, agent_pulse_on, build_app_icon_rgba, discover_system_mono_fonts, render_app,
     scroll_to_bottom_pill_rect, scrollbar_y_to_offset, terminal_scrollbar_rects, FontRenderer,
     HitTarget, ImagePreview, Layout, Rect, ResizeHandle, SettingsField, SystemFont, UiState,
     DIFF_FILE_ROW_HEIGHT, DIFF_LINE_HEIGHT, IMAGE_PREVIEW_MAX_H, IMAGE_PREVIEW_MAX_W,
@@ -52,6 +52,8 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Icon, Window, WindowId};
 
 const MAX_VISIBLE_SUGGESTIONS: usize = 8;
+/// How often the loop wakes to refresh agent status while an agent may be running.
+const AGENT_TICK: Duration = Duration::from_millis(250);
 
 /// Starts an ACP agent in `cwd` and wakes the event loop when it has news.
 fn acp_launcher(
@@ -104,6 +106,8 @@ struct App {
     wheel_scroll: WheelScrollAccumulator,
     sync_output_since: Option<Instant>,
     window_focused: bool,
+    /// Last drawn phase of the working-agent pulse.
+    agent_pulse: bool,
 }
 
 #[derive(Default)]
@@ -238,6 +242,7 @@ impl App {
             wheel_scroll: WheelScrollAccumulator::default(),
             sync_output_since: None,
             window_focused: true,
+            agent_pulse: false,
         };
         app.refresh_plugins_async();
         app.check_updates_async(false);
@@ -3585,6 +3590,24 @@ impl App {
 }
 
 impl ApplicationHandler<()> for App {
+    /// Refreshes the sidebar's agent status. A finished turn sends no output, so the loop wakes
+    /// on a timer while an agent may be running to notice the silence.
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        let (changed, working) = self.sessions.tick_agents(now, self.window_focused);
+        // A working agent's dot pulses; redraw only when the pulse flips, since every redraw
+        // comes back through here
+        let pulse = working && agent_pulse_on(now);
+        if changed || pulse != std::mem::replace(&mut self.agent_pulse, pulse) {
+            self.request_redraw();
+        }
+        event_loop.set_control_flow(if self.sessions.needs_agent_ticks() {
+            ControlFlow::WaitUntil(now + AGENT_TICK)
+        } else {
+            ControlFlow::Wait
+        });
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;

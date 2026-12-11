@@ -14,7 +14,9 @@ use crate::terminal::SearchMatch;
 use crate::theme::{Rgb, Theme, UserIdentity};
 use crate::updater::{UpdateStatus, CURRENT_VERSION};
 use fontdue::{Font, FontSettings, Metrics};
+use crate::agent_status::AgentActivity;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 use std::path::{Path, PathBuf};
 
 pub const SIDEBAR_WIDTH: u32 = 228;
@@ -22,6 +24,16 @@ pub const HEADER_HEIGHT: u32 = 38;
 const HEADER_MENU_ROW_HEIGHT: u32 = 28;
 pub const INPUT_BAR_HEIGHT: u32 = 62;
 pub const SESSION_ROW_HEIGHT: u32 = 36;
+
+/// Half-period of the pulse on a working agent's sidebar dot.
+pub const AGENT_PULSE_HALF: Duration = Duration::from_millis(500);
+
+/// Whether a working agent's dot is in the bright half of its pulse at `now`.
+pub fn agent_pulse_on(now: Instant) -> bool {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let start = *START.get_or_init(|| now);
+    (now.saturating_duration_since(start).as_millis() / AGENT_PULSE_HALF.as_millis()).is_multiple_of(2)
+}
 pub const PICKER_ROW_HEIGHT: u32 = 30;
 pub const SUGGESTION_ROW_HEIGHT: u32 = 26;
 pub const DIFF_FILE_ROW_HEIGHT: u32 = 24;
@@ -1873,11 +1885,24 @@ pub fn render_app(
             );
         }
 
-        // Background activity / exited status dot
+        // Exited, agent or background activity status dot
         if !is_renaming {
             let dot_r = Rect::new(row.x + row.w.saturating_sub(32), row.y + 15, 6, 6);
             if !sess.alive {
                 canvas.fill_rect(dot_r, theme.danger);
+            } else if let Some(activity) = sess.agent.activity() {
+                match activity {
+                    AgentActivity::Working => {
+                        let pulse = if agent_pulse_on(Instant::now()) {
+                            sess_accent
+                        } else {
+                            sess_accent.lerp(bg, 150)
+                        };
+                        canvas.fill_rect(dot_r, pulse);
+                    }
+                    AgentActivity::NeedsYou => canvas.fill_rect(dot_r, theme.syntax.path),
+                    AgentActivity::Idle => canvas.stroke_rect(dot_r, theme.fg_muted),
+                }
             } else if sess.has_unread_output && !is_active {
                 canvas.fill_rect(dot_r, theme.syntax.string_literal);
             }
