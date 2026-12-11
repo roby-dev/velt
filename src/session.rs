@@ -837,6 +837,14 @@ impl SessionManager {
         false
     }
 
+    /// Selects the session with this id; `false` when it is gone or already active.
+    pub fn select_by_id(&mut self, id: usize) -> bool {
+        match self.sessions.iter().position(|s| s.id == id) {
+            Some(idx) => self.select(idx),
+            None => false,
+        }
+    }
+
     pub fn rename(&mut self, idx: usize, new_title: &str) -> bool {
         let trimmed = new_title.trim();
         if trimmed.is_empty() {
@@ -1101,10 +1109,12 @@ impl SessionManager {
     }
 
     /// Drains all pending desktop notifications across every open session.
-    pub fn take_notifications(&mut self) -> Vec<crate::notify::DesktopNotification> {
+    /// Drains every session's pending notifications, each paired with its session's id.
+    pub fn take_notifications(&mut self) -> Vec<(usize, crate::notify::DesktopNotification)> {
         let mut out = Vec::new();
         for session in &mut self.sessions {
-            out.append(&mut session.pending_notifications);
+            let id = session.id;
+            out.extend(session.pending_notifications.drain(..).map(|n| (id, n)));
         }
         out
     }
@@ -1146,6 +1156,26 @@ mod tests {
 
         assert!(mgr.close_active());
         assert!(mgr.is_empty());
+    }
+
+    #[test]
+    fn selects_sessions_by_id_and_tags_notifications_with_it() {
+        let shells = discover_shells();
+        let shell = default_shell(&shells);
+        let mut mgr = SessionManager::new(80, 24, Rgb::new(220, 220, 220), Rgb::new(17, 19, 26), None);
+        mgr.spawn_session(shell.clone()).expect("spawn session 1");
+        mgr.spawn_session(shell).expect("spawn session 2");
+        let first_id = mgr.sessions()[0].id;
+
+        assert!(mgr.select_by_id(first_id));
+        assert_eq!(mgr.active_index(), 0);
+        assert!(!mgr.select_by_id(first_id), "already active");
+        assert!(!mgr.select_by_id(usize::MAX), "unknown id");
+        assert_eq!(mgr.active_index(), 0);
+
+        let note = crate::notify::DesktopNotification { title: "t".into(), body: "b".into() };
+        mgr.sessions[0].pending_notifications.push(note.clone());
+        assert_eq!(mgr.take_notifications(), vec![(first_id, note)]);
     }
 
     #[cfg(target_os = "windows")]

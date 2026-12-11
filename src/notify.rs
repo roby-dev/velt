@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::Duration;
@@ -48,22 +49,75 @@ pub const ACTIVATION_SCHEME: &str = "velt-activate";
 /// Flag the activation protocol handler passes to `velt.exe`, followed by the opened URI.
 pub const ACTIVATE_FLAG: &str = "--activate";
 
-/// The URI a toast opens when clicked, naming the Velt process to bring forward.
-pub fn activation_uri(pid: u32) -> String {
-    format!("{ACTIVATION_SCHEME}:{pid}")
+/// A parsed `velt-activate:` link: the Velt process to bring forward and, optionally, the session
+/// whose notification was clicked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Activation {
+    pub pid: u32,
+    pub session_id: Option<usize>,
 }
 
-/// Reads the process id from an activation URI; the shell may upper-case the scheme or append `/`.
-pub fn parse_activation_pid(uri: &str) -> Option<u32> {
+/// How long a clicked toast's session hand-off stays valid, so a leftover one cannot switch
+/// sessions on some later, unrelated focus change.
+const ACTIVATION_HANDOFF_MAX_AGE: Duration = Duration::from_secs(10);
+
+/// The URI a toast opens when clicked, naming the Velt process and the session to show.
+pub fn activation_uri(pid: u32, session_id: Option<usize>) -> String {
+    match session_id {
+        Some(id) => format!("{ACTIVATION_SCHEME}:{pid}/{id}"),
+        None => format!("{ACTIVATION_SCHEME}:{pid}"),
+    }
+}
+
+/// Reads an activation URI; the shell may upper-case the scheme or append `/`.
+pub fn parse_activation(uri: &str) -> Option<Activation> {
+    fn number(part: &str) -> Option<u64> {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        part.parse().ok()
+    }
     let (scheme, rest) = uri.split_once(':')?;
     if !scheme.eq_ignore_ascii_case(ACTIVATION_SCHEME) {
         return None;
     }
-    let digits = rest.trim_end_matches('/');
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    let mut parts = rest.trim_end_matches('/').split('/');
+    let pid = number(parts.next()?).and_then(|n| u32::try_from(n).ok()).filter(|&p| p != 0)?;
+    let session_id = match parts.next() {
+        Some(part) => Some(usize::try_from(number(part)?).ok()?),
+        None => None,
+    };
+    if parts.next().is_some() {
         return None;
     }
-    digits.parse().ok().filter(|&pid| pid != 0)
+    Some(Activation { pid, session_id })
+}
+
+/// Where a clicked toast leaves the session id for Velt process `pid` to pick up once focused.
+pub fn activation_handoff_path(dir: &Path, pid: u32) -> PathBuf {
+    dir.join(format!("velt-activate-{pid}"))
+}
+
+/// Leaves `session_id` for Velt process `pid`, before its window is brought to the front.
+pub fn write_activation_handoff(dir: &Path, pid: u32, session_id: usize) -> std::io::Result<()> {
+    std::fs::write(activation_handoff_path(dir, pid), session_id.to_string())
+}
+
+/// Takes the session id a clicked toast left for process `pid`, if it is recent. The file is
+/// removed either way, so it is used at most once.
+pub fn take_activation_handoff(dir: &Path, pid: u32) -> Option<usize> {
+    let path = activation_handoff_path(dir, pid);
+    let modified = std::fs::metadata(&path).ok()?.modified().ok();
+    let content = std::fs::read_to_string(&path).ok();
+    let _ = std::fs::remove_file(&path);
+    let fresh = modified.is_some_and(|m| match m.elapsed() {
+        Ok(age) => age <= ACTIVATION_HANDOFF_MAX_AGE,
+        Err(_) => true,
+    });
+    if !fresh {
+        return None;
+    }
+    content?.trim().parse().ok()
 }
 
 /// Brings the window of Velt process `pid` to the front. It runs in the short-lived process the
@@ -149,7 +203,8 @@ pub fn escape_xml(s: &str) -> String {
 }
 
 /// Dispatches a native OS desktop notification on a background thread (zero extra crates).
-pub fn send_desktop_notification(title: &str, body: &str) {
+/// `session_id` names the session to show when the notification is clicked (Windows only).
+pub fn send_desktop_notification(title: &str, body: &str, session_id: Option<usize>) {
     let clean_title = sanitize_notification_text(title, 80);
     let clean_body = sanitize_notification_text(body, 180);
     if clean_title.is_empty() && clean_body.is_empty() {
@@ -169,12 +224,12 @@ pub fn send_desktop_notification(title: &str, body: &str) {
     let _ = thread::Builder::new()
         .name("velt-notify".into())
         .spawn(move || {
-            send_os_notification(&title, &body);
+            send_os_notification(&title, &body, session_id);
         });
 }
 
 #[cfg(target_os = "macos")]
-fn send_os_notification(title: &str, body: &str) {
+fn send_os_notification(title: &str, body: &str, _session_id: Option<usize>) {
     let _ = Command::new("osascript")
         .args([
             "-e",
@@ -191,7 +246,7 @@ fn send_os_notification(title: &str, body: &str) {
 }
 
 #[cfg(target_os = "windows")]
-fn send_os_notification(title: &str, body: &str) {
+fn send_os_notification(title: &str, body: &str, session_id: Option<usize>) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let xml_title = escape_xml(title);
@@ -222,13 +277,13 @@ $toast = New-Object Windows.UI.Notifications.ToastNotification $xml
         .env("VELT_NOTIFY_TITLE", xml_title)
         .env("VELT_NOTIFY_BODY", xml_body)
         .env("VELT_EXE", std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default())
-        .env("VELT_ACTIVATE_URI", activation_uri(std::process::id()))
+        .env("VELT_ACTIVATE_URI", activation_uri(std::process::id(), session_id))
         .creation_flags(CREATE_NO_WINDOW)
         .output();
 }
 
 #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-fn send_os_notification(title: &str, body: &str) {
+fn send_os_notification(title: &str, body: &str, _session_id: Option<usize>) {
     let _ = Command::new("notify-send").args(["--", title, body]).output();
 }
 
@@ -237,25 +292,73 @@ mod tests {
     use super::*;
 
     #[test]
-    fn activation_uri_round_trips_the_pid() {
-        assert_eq!(activation_uri(4321), "velt-activate:4321");
-        assert_eq!(parse_activation_pid(&activation_uri(4321)), Some(4321));
+    fn activation_uri_round_trips_pid_and_session() {
+        assert_eq!(activation_uri(4321, Some(7)), "velt-activate:4321/7");
+        assert_eq!(
+            parse_activation(&activation_uri(4321, Some(7))),
+            Some(Activation { pid: 4321, session_id: Some(7) })
+        );
+        assert_eq!(activation_uri(4321, None), "velt-activate:4321");
+        assert_eq!(
+            parse_activation(&activation_uri(4321, None)),
+            Some(Activation { pid: 4321, session_id: None })
+        );
     }
 
     #[test]
-    fn parse_activation_pid_accepts_shell_variants() {
-        assert_eq!(parse_activation_pid("velt-activate:1234/"), Some(1234));
-        assert_eq!(parse_activation_pid("VELT-ACTIVATE:1234"), Some(1234));
+    fn parse_activation_accepts_shell_variants() {
+        assert_eq!(
+            parse_activation("velt-activate:1234/"),
+            Some(Activation { pid: 1234, session_id: None })
+        );
+        assert_eq!(
+            parse_activation("VELT-ACTIVATE:1234/5/"),
+            Some(Activation { pid: 1234, session_id: Some(5) })
+        );
     }
 
     #[test]
-    fn parse_activation_pid_rejects_anything_else() {
-        assert_eq!(parse_activation_pid("velt-activate:"), None);
-        assert_eq!(parse_activation_pid("velt-activate:0"), None);
-        assert_eq!(parse_activation_pid("velt-activate:12a"), None);
-        assert_eq!(parse_activation_pid("velt-activate:-5"), None);
-        assert_eq!(parse_activation_pid("other:1234"), None);
-        assert_eq!(parse_activation_pid("1234"), None);
+    fn parse_activation_rejects_anything_else() {
+        for uri in [
+            "velt-activate:",
+            "velt-activate:0",
+            "velt-activate:12a",
+            "velt-activate:-5",
+            "velt-activate:12/x",
+            "velt-activate:12/3/4",
+            "other:1234",
+            "1234",
+        ] {
+            assert_eq!(parse_activation(uri), None, "{uri}");
+        }
+    }
+
+    fn scratch_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("velt-test-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn activation_handoff_is_taken_once_by_its_process() {
+        let dir = scratch_dir("handoff-once");
+        write_activation_handoff(&dir, 99, 5).unwrap();
+        assert_eq!(take_activation_handoff(&dir, 100), None, "another process");
+        assert_eq!(take_activation_handoff(&dir, 99), Some(5));
+        assert_eq!(take_activation_handoff(&dir, 99), None, "taken only once");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stale_activation_handoff_is_dropped() {
+        let dir = scratch_dir("handoff-stale");
+        write_activation_handoff(&dir, 99, 5).unwrap();
+        let path = activation_handoff_path(&dir, 99);
+        let old = std::time::SystemTime::now() - Duration::from_secs(60);
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(old).unwrap();
+        assert_eq!(take_activation_handoff(&dir, 99), None);
+        assert!(!path.exists(), "a stale handoff is removed");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

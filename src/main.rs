@@ -3525,11 +3525,22 @@ impl App {
         self.request_redraw();
     }
 
+    /// Switches to the session whose desktop notification was clicked to focus Velt.
+    fn show_clicked_notification_session(&mut self) {
+        let handoff = my_warp::notify::take_activation_handoff(&std::env::temp_dir(), std::process::id());
+        if handoff.is_some_and(|id| self.sessions.select_by_id(id)) {
+            self.recompute_layout();
+            self.ui.suggestion_selected = 0;
+            self.ui.clear_selection();
+            self.request_redraw();
+        }
+    }
+
     fn dispatch_pending_notifications(&mut self) {
         let notifications = self.sessions.take_notifications();
         if !self.window_focused {
-            for notif in notifications {
-                send_desktop_notification(&notif.title, &notif.body);
+            for (session_id, notif) in notifications {
+                send_desktop_notification(&notif.title, &notif.body, Some(session_id));
             }
         }
     }
@@ -3706,6 +3717,7 @@ impl ApplicationHandler<()> for App {
                 if focused {
                     // Files may have changed in an editor while Velt was in the background
                     self.refresh_diff_status_async();
+                    self.show_clicked_notification_session();
                 }
             }
             WindowEvent::Resized(size) => self.handle_resize(size.width, size.height),
@@ -4367,8 +4379,15 @@ fn main() {
     {
         let args: Vec<String> = std::env::args().collect();
         if args.get(1).map(String::as_str) == Some(my_warp::notify::ACTIVATE_FLAG) {
-            if let Some(pid) = args.get(2).and_then(|uri| my_warp::notify::parse_activation_pid(uri)) {
-                my_warp::notify::activate_window(pid);
+            if let Some(target) = args.get(2).and_then(|uri| my_warp::notify::parse_activation(uri)) {
+                if let Some(session_id) = target.session_id {
+                    let _ = my_warp::notify::write_activation_handoff(
+                        &std::env::temp_dir(),
+                        target.pid,
+                        session_id,
+                    );
+                }
+                my_warp::notify::activate_window(target.pid);
             }
             return;
         }
