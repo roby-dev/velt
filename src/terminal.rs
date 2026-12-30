@@ -1632,8 +1632,8 @@ impl Perform for TerminalGrid {
                     let col = self.cursor_col.min(self.cols - 1);
                     let end = (col + count).min(self.cols);
                     clear_wide_boundaries(row, col, end, blank);
-                    for c in col..end {
-                        row[c] = blank;
+                    for cell in row.iter_mut().take(end).skip(col) {
+                        *cell = blank;
                     }
                 }
             }
@@ -1738,8 +1738,8 @@ impl Perform for TerminalGrid {
                         let col = self.cursor_col.min(self.cols - 1);
                         if let Some(row) = self.cells.get_mut(self.cursor_row) {
                             clear_wide_boundaries(row, col, self.cols, blank);
-                            for c in col..self.cols {
-                                row[c] = blank;
+                            for cell in row.iter_mut().take(self.cols).skip(col) {
+                                *cell = blank;
                             }
                         }
                         for r in self.cursor_row..self.rows {
@@ -1761,8 +1761,8 @@ impl Perform for TerminalGrid {
                         if let Some(row) = self.cells.get_mut(self.cursor_row) {
                             let end = self.cursor_col.min(self.cols - 1) + 1;
                             clear_wide_boundaries(row, 0, end, blank);
-                            for c in 0..end {
-                                row[c] = blank;
+                            for cell in row.iter_mut().take(end) {
+                                *cell = blank;
                             }
                         }
                     }
@@ -1790,8 +1790,8 @@ impl Perform for TerminalGrid {
                         0 => {
                             let col = self.cursor_col.min(self.cols - 1);
                             clear_wide_boundaries(row, col, self.cols, blank);
-                            for c in col..self.cols {
-                                row[c] = blank;
+                            for cell in row.iter_mut().take(self.cols).skip(col) {
+                                *cell = blank;
                             }
                             if let Some(w) = self.row_wrapped.get_mut(self.cursor_row) {
                                 *w = false;
@@ -1800,8 +1800,8 @@ impl Perform for TerminalGrid {
                         1 => {
                             let end = self.cursor_col.min(self.cols - 1) + 1;
                             clear_wide_boundaries(row, 0, end, blank);
-                            for c in 0..end {
-                                row[c] = blank;
+                            for cell in row.iter_mut().take(end) {
+                                *cell = blank;
                             }
                         }
                         2 => {

@@ -1483,6 +1483,7 @@ impl SettingsUiState {
     }
 }
 
+#[derive(Default)]
 pub struct SearchUiState {
     pub open: bool,
     pub query: String,
@@ -1490,17 +1491,7 @@ pub struct SearchUiState {
     pub active_idx: usize,
 }
 
-impl Default for SearchUiState {
-    fn default() -> Self {
-        Self {
-            open: false,
-            query: String::new(),
-            matches: Vec::new(),
-            active_idx: 0,
-        }
-    }
-}
-
+#[derive(Default)]
 pub struct PaletteUiState {
     pub open: bool,
     pub query: String,
@@ -1508,47 +1499,18 @@ pub struct PaletteUiState {
     pub adding: bool,
 }
 
-impl Default for PaletteUiState {
-    fn default() -> Self {
-        Self {
-            open: false,
-            query: String::new(),
-            selected: 0,
-            adding: false,
-        }
-    }
-}
-
+#[derive(Default)]
 pub struct PortsUiState {
     pub open: bool,
     pub loading: bool,
     pub ports: Vec<ListeningPort>,
 }
 
-impl Default for PortsUiState {
-    fn default() -> Self {
-        Self {
-            open: false,
-            loading: false,
-            ports: Vec::new(),
-        }
-    }
-}
-
+#[derive(Default)]
 pub struct HistoryModalUiState {
     pub open: bool,
     pub query: String,
     pub selected: usize,
-}
-
-impl Default for HistoryModalUiState {
-    fn default() -> Self {
-        Self {
-            open: false,
-            query: String::new(),
-            selected: 0,
-        }
-    }
 }
 
 #[derive(Default)]
@@ -1697,7 +1659,6 @@ impl UiState {
 }
 
 /// Renders the entire terminal application into the 2D software framebuffer.
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 pub fn render_app(
     pixels: &mut [u32],

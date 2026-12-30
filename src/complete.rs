@@ -189,7 +189,7 @@ pub fn longest_common_prefix(items: &[CompletionItem]) -> Option<String> {
         let mut shared = 0;
         for (a, b) in prefix.iter().zip(chars.iter()) {
             #[cfg(any(target_os = "windows", target_os = "macos"))]
-            let eq = a.to_ascii_lowercase() == b.to_ascii_lowercase();
+            let eq = a.eq_ignore_ascii_case(b);
             #[cfg(not(any(target_os = "windows", target_os = "macos")))]
             let eq = a == b;
             if eq {
@@ -324,8 +324,8 @@ fn complete_path(
         }
     }
 
-    dirs.sort_by(|a, b| a.display.to_lowercase().cmp(&b.display.to_lowercase()));
-    files.sort_by(|a, b| a.display.to_lowercase().cmp(&b.display.to_lowercase()));
+    dirs.sort_by_key(|a| a.display.to_lowercase());
+    files.sort_by_key(|a| a.display.to_lowercase());
     dirs.extend(files);
     dirs.truncate(limit);
     dirs

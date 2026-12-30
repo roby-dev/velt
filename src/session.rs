@@ -1138,6 +1138,22 @@ impl SessionManager {
     }
 }
 
+/// Keeps a scrolled-up viewport anchored on the same lines when new PTY output scrolls in.
+fn adjust_scroll_offset(
+    scroll_offset: usize,
+    prev_scroll_base: usize,
+    new_scroll_base: usize,
+    scrollback_len: usize,
+    in_alt_screen: bool,
+    screen_cleared: bool,
+) -> usize {
+    if in_alt_screen || screen_cleared || scroll_offset == 0 {
+        return 0;
+    }
+    let added = new_scroll_base.saturating_sub(prev_scroll_base);
+    scroll_offset.saturating_add(added).min(scrollback_len)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1431,20 +1447,4 @@ mod tests {
         assert_eq!(adjust_scroll_offset(8, 10, 15, 20, true, false), 0);
         assert_eq!(adjust_scroll_offset(8, 10, 15, 20, false, true), 0);
     }
-}
-
-/// Keeps a scrolled-up viewport anchored on the same lines when new PTY output scrolls in.
-fn adjust_scroll_offset(
-    scroll_offset: usize,
-    prev_scroll_base: usize,
-    new_scroll_base: usize,
-    scrollback_len: usize,
-    in_alt_screen: bool,
-    screen_cleared: bool,
-) -> usize {
-    if in_alt_screen || screen_cleared || scroll_offset == 0 {
-        return 0;
-    }
-    let added = new_scroll_base.saturating_sub(prev_scroll_base);
-    scroll_offset.saturating_add(added).min(scrollback_len)
 }

@@ -596,7 +596,7 @@ mod tests {
         let exe = dir.join("codex-acp.exe");
         fs::write(&exe, "").unwrap();
 
-        let got = resolve_adapter_in_paths(Agent::Codex, &[dir.clone()]).unwrap();
+        let got = resolve_adapter_in_paths(Agent::Codex, std::slice::from_ref(&dir)).unwrap();
         assert_eq!(got.0, exe.to_string_lossy());
         assert!(got.1.is_empty());
         let _ = fs::remove_dir_all(&dir);
@@ -616,7 +616,7 @@ mod tests {
         let node = dir.join("node.exe");
         fs::write(&node, "").unwrap();
 
-        let got = resolve_adapter_in_paths(Agent::Codex, &[dir.clone()]).unwrap();
+        let got = resolve_adapter_in_paths(Agent::Codex, std::slice::from_ref(&dir)).unwrap();
         assert_eq!(got.0, node.to_string_lossy());
         assert_eq!(got.1, vec![script.to_string_lossy().into_owned()]);
         let _ = fs::remove_dir_all(&dir);
@@ -636,11 +636,11 @@ mod tests {
         let node = dir.join("node.exe");
         fs::write(&node, "").unwrap();
 
-        let got = resolve_adapter_in_paths(Agent::Claude, &[dir.clone()]).unwrap();
+        let got = resolve_adapter_in_paths(Agent::Claude, std::slice::from_ref(&dir)).unwrap();
         assert_eq!(got.0, node.to_string_lossy());
         assert_eq!(got.1, vec![script.to_string_lossy().into_owned()]);
-        assert!(resolve_adapter_in_paths(Agent::Codex, &[dir.clone()]).is_none());
-        assert!(resolve_adapter_in_paths(Agent::Antigravity, &[dir.clone()]).is_none());
+        assert!(resolve_adapter_in_paths(Agent::Codex, std::slice::from_ref(&dir)).is_none());
+        assert!(resolve_adapter_in_paths(Agent::Antigravity, std::slice::from_ref(&dir)).is_none());
         assert_eq!(Agent::Claude.command().0, "claude-agent-acp");
         assert_eq!(Agent::ALL.len(), 3);
         let _ = fs::remove_dir_all(&dir);
@@ -649,7 +649,7 @@ mod tests {
     #[test]
     fn returns_none_when_codex_acp_is_absent() {
         let dir = temp_dir("none");
-        assert!(resolve_adapter_in_paths(Agent::Codex, &[dir.clone()]).is_none());
+        assert!(resolve_adapter_in_paths(Agent::Codex, std::slice::from_ref(&dir)).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 }

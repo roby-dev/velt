@@ -20,8 +20,9 @@ pub struct ReleaseInfo {
     pub download_url: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum UpdateStatus {
+    #[default]
     Idle,
     Checking,
     UpToDate,
@@ -31,11 +32,6 @@ pub enum UpdateStatus {
     Error { message: String, from_install: bool },
 }
 
-impl Default for UpdateStatus {
-    fn default() -> Self {
-        Self::Idle
-    }
-}
 
 impl UpdateStatus {
     pub fn shows_header_pill(&self) -> bool {
@@ -206,7 +202,7 @@ pub fn parse_github_release_json(json: &str, asset_name: &str) -> Option<Release
 }
 
 fn hidden_command(program: &str) -> Command {
-    let mut cmd = Command::new(program);
+    let cmd = Command::new(program);
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
