@@ -901,4 +901,48 @@ mod tests {
         assert!(mismatch.unwrap_err().contains("mismatch"));
         assert!(no_line.is_err());
     }
+
+    #[test]
+    fn checksum_parser_rejects_near_miss_names_and_takes_first_match() {
+        let a = "velt-macos-arm64";
+        let h = "ab".repeat(32);
+        let z = "0".repeat(64);
+        for n in ["velt-macos-arm64.dmg", "velt-macos-arm64x", "dist/velt-macos-arm64", "velt-macos-arm64 "] {
+            assert!(find_expected_checksum(&format!("{z}  {n}\n"), a).is_err(), "{n}");
+        }
+        assert!(find_expected_checksum(&format!("{h}\t{a}\n"), a).is_err());
+        assert!(find_expected_checksum(&format!("zz  {a}\n{h}  {a}\n"), a).is_err());
+        assert_eq!(find_expected_checksum(&format!("{h}  {a}\n{z}  {a}\n"), a).unwrap(), h);
+        assert_eq!(find_expected_checksum(&format!("{}  {a}\n", h.to_uppercase()), a).unwrap(), h);
+    }
+
+    #[test]
+    fn checksum_url_rejects_spoofed_asset_urls() {
+        let a = "velt-macos-arm64";
+        for d in [
+            "https://github.com/roby-dev/velt/releases/download/v1/velt-macos-arm64#f",
+            "https://github.com/roby-dev/velt/releases/download/v1%2F..%2Fx/velt-macos-arm64",
+            "https://github.com/roby-dev/velt/releases/download//velt-macos-arm64",
+            "https://github.com/roby-dev/velt2/releases/download/v1/velt-macos-arm64",
+            "https://github.com.evil.com/roby-dev/velt/releases/download/v1/velt-macos-arm64",
+            "http://github.com/roby-dev/velt/releases/download/v1/velt-macos-arm64",
+        ] {
+            assert_eq!(checksums_url_for(d, a), None, "{d}");
+        }
+        assert_eq!(
+            checksums_url_for(
+                "https://github.com/roby-dev/velt/releases/download/velt-macos-arm64/velt-macos-arm64",
+                a
+            )
+            .as_deref(),
+            Some("https://github.com/roby-dev/velt/releases/download/velt-macos-arm64/SHA256SUMS")
+        );
+    }
+
+    #[test]
+    fn sha256_padding_boundaries_match_reference() {
+        assert_eq!(sha256_hex_of(&[b'a'; 55]), "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318");
+        assert_eq!(sha256_hex_of(&[b'a'; 56]), "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a");
+        assert_eq!(sha256_hex_of(&[b'a'; 64]), "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb");
+    }
 }
