@@ -116,6 +116,18 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Generate SHA256SUMS
+        shell: bash
+        working-directory: dist
+        run: |
+          # Standard sha256sum format, bare file names; covers every other asset.
+          files=()
+          for f in *; do
+            [[ -f "$f" && "$f" != SHA256SUMS ]] && files+=("$f")
+          done
+          sha256sum "${files[@]}" > SHA256SUMS
+          cat SHA256SUMS
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:

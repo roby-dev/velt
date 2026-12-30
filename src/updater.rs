@@ -11,6 +11,8 @@ pub const RELEASES_PAGE_URL: &str = "https://github.com/roby-dev/velt/releases/l
 const TRUSTED_RELEASE_TAG_PREFIX: &str = "https://github.com/roby-dev/velt/releases/tag/";
 const TRUSTED_DOWNLOAD_PREFIX: &str = "https://github.com/roby-dev/velt/releases/download/";
 const MIN_BINARY_BYTES: u64 = 200_000;
+/// Release asset (published by release.yml) listing the SHA-256 of every other asset.
+const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseInfo {
@@ -320,6 +322,199 @@ pub fn read_file_header(path: &Path) -> Result<Vec<u8>, String> {
     Ok(buf[..n].to_vec())
 }
 
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+/// Minimal streaming SHA-256 (FIPS 180-4); the updater avoids extra crates.
+struct Sha256 {
+    state: [u32; 8],
+    block: [u8; 64],
+    block_len: usize,
+    total_len: u64,
+}
+
+impl Sha256 {
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
+                0x1f83d9ab, 0x5be0cd19,
+            ],
+            block: [0; 64],
+            block_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for (i, word) in w.iter_mut().take(16).enumerate() {
+            let b = &block[i * 4..i * 4 + 4];
+            *word = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, v) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *slot = slot.wrapping_add(v);
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        while !data.is_empty() {
+            let take = (64 - self.block_len).min(data.len());
+            self.block[self.block_len..self.block_len + take].copy_from_slice(&data[..take]);
+            self.block_len += take;
+            data = &data[take..];
+            if self.block_len == 64 {
+                Self::compress(&mut self.state, &self.block);
+                self.block_len = 0;
+            }
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.update(&[0x80]);
+        while self.block_len != 56 {
+            self.update(&[0]);
+        }
+        self.update(&bit_len.to_be_bytes());
+        let mut out = [0u8; 32];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Streams a file through SHA-256 and returns the lowercase hex digest.
+fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    let mut file = fs::File::open(path).map_err(|e| format!("cannot checksum download: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("cannot checksum download: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(to_hex(&hasher.finalize()))
+}
+
+/// Finds the expected SHA-256 for `asset_name` in a `sha256sum`-format body
+/// (`<hex>  <name>` or `<hex> *<name>`, LF or CRLF). Returns it lowercased.
+fn find_expected_checksum(body: &str, asset_name: &str) -> Result<String, String> {
+    for line in body.lines() {
+        let line = line.trim_end_matches('\r');
+        let Some((hash, rest)) = line.split_once(' ') else {
+            continue;
+        };
+        let name = rest.strip_prefix(' ').or_else(|| rest.strip_prefix('*'));
+        if name != Some(asset_name) {
+            continue;
+        }
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("malformed checksum for {asset_name} in {CHECKSUMS_ASSET_NAME}"));
+        }
+        return Ok(hash.to_ascii_lowercase());
+    }
+    Err(format!("no checksum for {asset_name} in {CHECKSUMS_ASSET_NAME}"))
+}
+
+/// Fails unless the SHA-256 of `path` equals the checksum listed for `asset_name`.
+fn verify_file_checksum(path: &Path, checksums_body: &str, asset_name: &str) -> Result<(), String> {
+    let expected = find_expected_checksum(checksums_body, asset_name)?;
+    let actual = sha256_file_hex(path)?;
+    if actual != expected {
+        return Err(format!(
+            "checksum mismatch for downloaded update (expected {expected}, got {actual})"
+        ));
+    }
+    Ok(())
+}
+
+/// Derives the `SHA256SUMS` URL of the same release from a trusted asset download URL.
+fn checksums_url_for(download_url: &str, asset_name: &str) -> Option<String> {
+    if !is_trusted_download_url(download_url, asset_name) {
+        return None;
+    }
+    let base = download_url.strip_suffix(asset_name)?;
+    let url = format!("{base}{CHECKSUMS_ASSET_NAME}");
+    is_trusted_download_url(&url, CHECKSUMS_ASSET_NAME).then_some(url)
+}
+
+/// Downloads the release checksum file (small text) into memory.
+fn fetch_checksums(url: &str) -> Result<String, String> {
+    let output = hidden_command(curl_program())
+        .args([
+            "-fsSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--globoff",
+            "--max-time",
+            "15",
+            "-H",
+            "User-Agent: velt",
+            "--",
+            url,
+        ])
+        .output()
+        .map_err(|e| format!("checksum download failed to start: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "cannot download {CHECKSUMS_ASSET_NAME} ({}); update refused",
+            output.status
+        ));
+    }
+    String::from_utf8(output.stdout)
+        .map_err(|_| format!("{CHECKSUMS_ASSET_NAME} is not valid text; update refused"))
+}
+
 struct StagingCleanupGuard(Option<PathBuf>);
 
 impl StagingCleanupGuard {
@@ -348,6 +543,9 @@ pub fn download_and_install_update(info: &ReleaseInfo) -> Result<(String, PathBu
     if !is_trusted_download_url(&info.download_url, asset_name) {
         return Err("untrusted update download URL".to_string());
     }
+    let checksums_url = checksums_url_for(&info.download_url, asset_name)
+        .ok_or_else(|| "untrusted update checksum URL".to_string())?;
+    let checksums_body = fetch_checksums(&checksums_url)?;
     let current_exe =
         std::env::current_exe().map_err(|e| format!("cannot locate current binary: {e}"))?;
     let staging = sibling_with_suffix(&current_exe, ".new");
@@ -391,6 +589,9 @@ pub fn download_and_install_update(info: &ReleaseInfo) -> Result<(String, PathBu
     if !validate_binary_header(&header) {
         return Err("downloaded file is not a valid executable".to_string());
     }
+
+    // Integrity gate: fail closed before the binary is swapped in.
+    verify_file_checksum(&staging, &checksums_body, asset_name)?;
 
     #[cfg(target_os = "windows")]
     {
@@ -576,5 +777,128 @@ mod tests {
             info.html_url,
             "https://github.com/roby-dev/velt/releases/tag/v0.8.0"
         );
+    }
+
+    const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    fn sha256_hex_of(data: &[u8]) -> String {
+        let mut h = Sha256::new();
+        h.update(data);
+        to_hex(&h.finalize())
+    }
+
+    #[test]
+    fn sha256_standard_vectors() {
+        assert_eq!(
+            sha256_hex_of(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(sha256_hex_of(b"abc"), ABC_SHA256);
+        assert_eq!(
+            sha256_hex_of(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        let mut h = Sha256::new();
+        let chunk = [b'a'; 1000];
+        for _ in 0..1000 {
+            h.update(&chunk);
+        }
+        assert_eq!(
+            to_hex(&h.finalize()),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+    }
+
+    #[test]
+    fn sha256_streaming_split_matches_one_shot() {
+        let mut h = Sha256::new();
+        h.update(b"a");
+        h.update(b"b");
+        h.update(b"c");
+        assert_eq!(to_hex(&h.finalize()), ABC_SHA256);
+    }
+
+    #[test]
+    fn parses_checksum_line_for_asset() {
+        let other = "0".repeat(64);
+        let body = format!(
+            "{other}  velt-windows-x64.exe\n{ABC_SHA256}  velt-macos-arm64\n{other}  Velt-macos-arm64.dmg\n"
+        );
+        assert_eq!(
+            find_expected_checksum(&body, "velt-macos-arm64").unwrap(),
+            ABC_SHA256
+        );
+        // Binary-mode marker and CRLF line endings.
+        let body = format!("{other}  other\r\n{ABC_SHA256} *velt-macos-arm64\r\n");
+        assert_eq!(
+            find_expected_checksum(&body, "velt-macos-arm64").unwrap(),
+            ABC_SHA256
+        );
+    }
+
+    #[test]
+    fn rejects_bad_checksum_files() {
+        let asset = "velt-macos-arm64";
+        assert!(find_expected_checksum("", asset).is_err());
+        let other = "0".repeat(64);
+        // No line for the asset (name must match exactly, not as a suffix).
+        assert!(find_expected_checksum(&format!("{other}  evil-{asset}\n"), asset).is_err());
+        // Malformed hex and wrong lengths.
+        let non_hex = format!("{}g", "a".repeat(63));
+        assert!(find_expected_checksum(&format!("{non_hex}  {asset}\n"), asset).is_err());
+        assert!(find_expected_checksum(&format!("{}  {asset}\n", "a".repeat(63)), asset).is_err());
+        assert!(find_expected_checksum(&format!("{}  {asset}\n", "a".repeat(65)), asset).is_err());
+    }
+
+    #[test]
+    fn checksum_url_allowlist_and_derivation() {
+        let ok = "https://github.com/roby-dev/velt/releases/download/v0.8.0/SHA256SUMS";
+        assert!(is_trusted_download_url(ok, CHECKSUMS_ASSET_NAME));
+        assert!(!is_trusted_download_url(
+            "https://evil.example.com/roby-dev/velt/releases/download/v0.8.0/SHA256SUMS",
+            CHECKSUMS_ASSET_NAME
+        ));
+        assert!(!is_trusted_download_url(
+            "https://github.com/attacker/velt/releases/download/v0.8.0/SHA256SUMS",
+            CHECKSUMS_ASSET_NAME
+        ));
+        assert!(!is_trusted_download_url(
+            "https://github.com/roby-dev/velt/releases/download/v1/../../../../attacker/evil/releases/download/v1/SHA256SUMS",
+            CHECKSUMS_ASSET_NAME
+        ));
+        assert!(!is_trusted_download_url(
+            "https://github.com/roby-dev/velt/releases/download/v1/SHA256SUMS?x=1",
+            CHECKSUMS_ASSET_NAME
+        ));
+
+        let asset = "velt-macos-arm64";
+        let dl = format!("https://github.com/roby-dev/velt/releases/download/v0.8.0/{asset}");
+        assert_eq!(checksums_url_for(&dl, asset).as_deref(), Some(ok));
+        assert_eq!(
+            checksums_url_for("https://evil.example.com/v0.8.0/velt-macos-arm64", asset),
+            None
+        );
+    }
+
+    fn temp_file_with(name: &str, data: &[u8]) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("velt_test_{}_{name}", std::process::id()));
+        fs::write(&path, data).unwrap();
+        path
+    }
+
+    #[test]
+    fn verify_checksum_accepts_match_and_rejects_mismatch() {
+        let asset = "velt-macos-arm64";
+        let path = temp_file_with("verify_ok.bin", b"abc");
+        let good = format!("{ABC_SHA256}  {asset}\n");
+        let bad = format!("{}  {asset}\n", "0".repeat(64));
+        let missing = format!("{ABC_SHA256}  something-else\n");
+        let ok = verify_file_checksum(&path, &good, asset);
+        let mismatch = verify_file_checksum(&path, &bad, asset);
+        let no_line = verify_file_checksum(&path, &missing, asset);
+        let _ = fs::remove_file(&path);
+        assert!(ok.is_ok());
+        assert!(mismatch.unwrap_err().contains("mismatch"));
+        assert!(no_line.is_err());
     }
 }
