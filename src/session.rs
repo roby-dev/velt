@@ -494,6 +494,10 @@ impl Session {
         if let Some(pid) = self.child.process_id() {
             return descendant_names(&windows_process_table(), pid);
         }
+        #[cfg(target_os = "macos")]
+        if let Some(pid) = self.child.process_id() {
+            return macos_descendant_names(pid);
+        }
         Vec::new()
     }
 
@@ -572,6 +576,69 @@ fn windows_process_table() -> Vec<(u32, u32, String)> {
         CloseHandle(snapshot);
     }
     table
+}
+
+/// Lists the programs below `root` (lowercase short names) through libproc.
+#[cfg(target_os = "macos")]
+fn macos_descendant_names(root: u32) -> Vec<String> {
+    descendant_names(&macos_process_table(root), root)
+}
+
+/// Maximum number of processes collected below one shell, so a fork bomb cannot stall a scan.
+#[cfg(target_os = "macos")]
+const MAX_TRACKED_PROCESSES: usize = 4096;
+
+/// Snapshots the processes below `root` as `(pid, parent_pid, name)` with libproc, walking
+/// child lists breadth first. Processes that exit mid-scan are skipped.
+#[cfg(target_os = "macos")]
+fn macos_process_table(root: u32) -> Vec<(u32, u32, String)> {
+    let mut table = Vec::new();
+    let mut queue = std::collections::VecDeque::from([root]);
+    while let Some(parent) = queue.pop_front() {
+        for pid in macos_child_pids(parent) {
+            if table.len() >= MAX_TRACKED_PROCESSES {
+                return table;
+            }
+            if let Some(name) = macos_process_name(pid) {
+                table.push((pid, parent, name));
+            }
+            queue.push_back(pid);
+        }
+    }
+    table
+}
+
+/// Direct children of `parent`; empty if it has none or has already exited.
+#[cfg(target_os = "macos")]
+fn macos_child_pids(parent: u32) -> Vec<u32> {
+    let mut buf = [0 as libc::pid_t; 1024];
+    // SAFETY: the buffer is a local array and its byte size is passed as the limit, so the
+    // call cannot write past it.
+    let written = unsafe {
+        libc::proc_listchildpids(
+            parent as libc::pid_t,
+            buf.as_mut_ptr().cast(),
+            std::mem::size_of_val(&buf) as libc::c_int,
+        )
+    };
+    if written <= 0 {
+        return Vec::new();
+    }
+    // The buffer starts zeroed and pid 0 is never a child, so unused slots are skipped
+    // whether the call reports a count of pids or of bytes.
+    buf.iter().filter(|&&pid| pid > 0).map(|&pid| pid as u32).collect()
+}
+
+/// Short name of `pid` (e.g. `claude`, `node`), or `None` if it is gone.
+#[cfg(target_os = "macos")]
+fn macos_process_name(pid: u32) -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: the buffer is a local array and its length is passed as the limit, so the call
+    // cannot write past it.
+    let len = unsafe {
+        libc::proc_name(pid as libc::c_int, buf.as_mut_ptr().cast(), buf.len() as u32)
+    };
+    (len > 0).then(|| String::from_utf8_lossy(&buf[..(len as usize).min(buf.len())]).into_owned())
 }
 
 /// Splits the final command of a chained invocation (e.g. `cd app && agy`) into its lowercase
@@ -1104,7 +1171,9 @@ impl SessionManager {
                     .process_id()
                     .map(|pid| descendant_names(&table, pid))
                     .unwrap_or_default();
-                #[cfg(not(windows))]
+                #[cfg(target_os = "macos")]
+                let programs = sess.child.process_id().map(macos_descendant_names).unwrap_or_default();
+                #[cfg(not(any(windows, target_os = "macos")))]
                 let programs: Vec<String> = Vec::new();
                 let agent = detect_agent(&programs, sess.running_command());
                 sess.agent.set_agent(agent, now);
@@ -1430,6 +1499,16 @@ mod tests {
     fn process_table_includes_this_test_process() {
         let me = std::process::id();
         assert!(windows_process_table().iter().any(|(pid, _, _)| *pid == me));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_descendants_include_a_spawned_child() {
+        let mut child = std::process::Command::new("sleep").arg("5").spawn().unwrap();
+        let names = macos_descendant_names(std::process::id());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(names.iter().any(|n| n == "sleep"), "{names:?}");
     }
 
     #[test]
