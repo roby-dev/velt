@@ -716,6 +716,9 @@ pub struct SessionManager {
 
 /// How often the process tree is rescanned to find agents.
 pub const AGENT_SCAN_INTERVAL: Duration = Duration::from_millis(1000);
+/// How often agent status is refreshed while an agent works, to pulse its dot and notice the
+/// silence that ends its turn.
+pub const AGENT_TICK: Duration = Duration::from_millis(250);
 
 impl SessionManager {
     pub fn new(
@@ -1068,6 +1071,21 @@ impl SessionManager {
             .any(|s| s.agent.needs_ticks() || s.effective_passthrough())
     }
 
+    /// How long the event loop may sleep before agent status needs another look, or `None` when
+    /// only an event can change it. Output wakes the loop by itself, so only a working agent
+    /// (whose turn ends in silence) needs the fast tick; otherwise the loop wakes just to rescan.
+    pub fn agent_tick_interval(&self) -> Option<Duration> {
+        if self
+            .sessions
+            .iter()
+            .any(|s| s.agent.activity() == Some(AgentActivity::Working))
+        {
+            Some(AGENT_TICK)
+        } else {
+            self.needs_agent_ticks().then_some(AGENT_SCAN_INTERVAL)
+        }
+    }
+
     /// Updates every session's agent status at `now`. Processes are rescanned at most once per
     /// [`AGENT_SCAN_INTERVAL`]. A session counts as viewed when it is on screen and the window
     /// has focus. Returns whether any status changed and whether any agent is working.
@@ -1176,6 +1194,34 @@ mod tests {
         let note = crate::notify::DesktopNotification { title: "t".into(), body: "b".into() };
         mgr.sessions[0].pending_notifications.push(note.clone());
         assert_eq!(mgr.take_notifications(), vec![(first_id, note)]);
+    }
+
+    #[test]
+    fn agent_ticks_are_fast_only_while_an_agent_works() {
+        let shells = discover_shells();
+        let shell = default_shell(&shells);
+        let mut mgr = SessionManager::new(80, 24, Rgb::new(220, 220, 220), Rgb::new(17, 19, 26), None);
+        mgr.spawn_session(shell).expect("spawn session");
+        assert_eq!(mgr.agent_tick_interval(), None, "a plain shell needs no timer");
+
+        // A TUI or an agent may be starting: rescan processes, no faster than the scan interval
+        mgr.sessions[0].input.passthrough = true;
+        assert_eq!(mgr.agent_tick_interval(), Some(AGENT_SCAN_INTERVAL));
+
+        // An idle agent only needs the rescan that notices it exit; its output wakes the loop
+        let t0 = Instant::now();
+        mgr.sessions[0].input.passthrough = false;
+        mgr.sessions[0].agent.set_agent(Some("claude"), t0);
+        assert_eq!(mgr.agent_tick_interval(), Some(AGENT_SCAN_INTERVAL));
+
+        // A working agent ticks fast to pulse its dot and notice its turn ending
+        let mut at = t0;
+        while at <= t0 + Duration::from_millis(2000) {
+            mgr.sessions[0].agent.on_output(at);
+            at += Duration::from_millis(200);
+        }
+        mgr.sessions[0].agent.tick(t0 + Duration::from_millis(2000), true);
+        assert_eq!(mgr.agent_tick_interval(), Some(AGENT_TICK));
     }
 
     #[cfg(target_os = "windows")]

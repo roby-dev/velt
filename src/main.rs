@@ -52,8 +52,6 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Icon, Window, WindowId};
 
 const MAX_VISIBLE_SUGGESTIONS: usize = 8;
-/// How often the loop wakes to refresh agent status while an agent may be running.
-const AGENT_TICK: Duration = Duration::from_millis(250);
 
 /// Starts an ACP agent in `cwd` and wakes the event loop when it has news.
 fn acp_launcher(
@@ -3602,7 +3600,8 @@ impl App {
 
 impl ApplicationHandler<()> for App {
     /// Refreshes the sidebar's agent status. A finished turn sends no output, so the loop wakes
-    /// on a timer while an agent may be running to notice the silence.
+    /// on a timer while an agent works to notice the silence, and more slowly while one may be
+    /// starting or running idle.
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
         let (changed, working) = self.sessions.tick_agents(now, self.window_focused);
@@ -3615,10 +3614,9 @@ impl ApplicationHandler<()> for App {
         if changed || pulse != std::mem::replace(&mut self.agent_pulse, pulse) {
             self.request_redraw();
         }
-        event_loop.set_control_flow(if self.sessions.needs_agent_ticks() {
-            ControlFlow::WaitUntil(now + AGENT_TICK)
-        } else {
-            ControlFlow::Wait
+        event_loop.set_control_flow(match self.sessions.agent_tick_interval() {
+            Some(interval) => ControlFlow::WaitUntil(now + interval),
+            None => ControlFlow::Wait,
         });
     }
 
