@@ -1924,6 +1924,18 @@ impl App {
         }
     }
 
+    fn toggle_palette(&mut self) {
+        self.ui.palette.open = !self.ui.palette.open;
+        self.ui.palette.adding = false;
+        self.ui.palette.query.clear();
+        self.ui.palette.selected = 0;
+        if self.ui.palette.open {
+            if let Err(e) = self.snippets.refresh() {
+                self.ui.toast = Some(format!("Could not read your snippets: {e}"));
+            }
+        }
+    }
+
     fn toggle_sidebar(&mut self) {
         self.ui.sidebar_visible = !self.ui.sidebar_visible;
         if !self.ui.sidebar_visible {
@@ -2021,10 +2033,7 @@ impl App {
                 self.ui.search.open = false;
                 self.ui.history_modal.open = false;
                 self.ui.ports.open = false;
-                self.ui.palette.open = !self.ui.palette.open;
-                self.ui.palette.adding = false;
-                self.ui.palette.query.clear();
-                self.ui.palette.selected = 0;
+                self.toggle_palette();
             }
             HitTarget::PaletteClose => {
                 self.ui.palette.open = false;
@@ -2044,7 +2053,9 @@ impl App {
                     .get(i)
                     .map(|(idx, _)| *idx);
                 if let Some(idx) = real_idx {
-                    self.snippets.remove(idx);
+                    if let Err(e) = self.snippets.remove(idx) {
+                        self.ui.toast = Some(format!("Could not delete the snippet: {e}"));
+                    }
                     self.ui.palette.selected = 0;
                 }
             }
@@ -2712,11 +2723,17 @@ impl App {
             Key::Named(NamedKey::Enter) => {
                 if self.ui.palette.adding {
                     if let Some((name, cmd)) = self.ui.palette.query.split_once('=') {
-                        if self.snippets.upsert(name, cmd) {
-                            self.ui.palette.adding = false;
-                            self.ui.palette.query.clear();
-                            self.ui.palette.selected = 0;
-                            self.ui.toast = Some("Saved local snippet!".to_string());
+                        match self.snippets.upsert(name, cmd) {
+                            Ok(true) => {
+                                self.ui.palette.adding = false;
+                                self.ui.palette.query.clear();
+                                self.ui.palette.selected = 0;
+                                self.ui.toast = Some("Saved local snippet!".to_string());
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                self.ui.toast = Some(format!("Could not save the snippet: {e}"));
+                            }
                         }
                     }
                 } else {
@@ -2974,10 +2991,7 @@ impl App {
                     self.ui.search.open = false;
                     self.ui.history_modal.open = false;
                     self.ui.ports.open = false;
-                    self.ui.palette.open = !self.ui.palette.open;
-                    self.ui.palette.adding = false;
-                    self.ui.palette.query.clear();
-                    self.ui.palette.selected = 0;
+                    self.toggle_palette();
                     self.request_redraw();
                     return;
                 }

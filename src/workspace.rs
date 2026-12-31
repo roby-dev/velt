@@ -1,10 +1,11 @@
 use crate::complete::strip_verbatim_prefix;
 use crate::config::{format_hex_color, parse_hex_color};
+use crate::safe_file::{read_if_exists, write_atomic};
 use crate::theme::Rgb;
 use std::collections::HashSet;
 use std::fs::{self, File, TryLockError};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
@@ -17,10 +18,6 @@ pub const SLOT_FLAG: &str = "--workspace-slot";
 const STATE_FILE: &str = "state.tsv";
 /// Newer state saved while another program kept `state.tsv` from being replaced.
 const PENDING_STATE_FILE: &str = "state.pending.tsv";
-
-/// How often a file briefly held by an antivirus or backup tool is tried again.
-const BUSY_RETRIES: u32 = 5;
-const BUSY_RETRY_DELAY: Duration = Duration::from_millis(20);
 
 /// How long session changes may stay unsaved before they are written in the background.
 pub const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(30);
@@ -148,41 +145,6 @@ fn transcript_file_name(transcript: &str) -> String {
     let mut hasher = DefaultHasher::new();
     transcript.hash(&mut hasher);
     format!("session_{:016x}.txt", hasher.finish())
-}
-
-/// Writes `bytes` to a temporary sibling and renames it over `path` once it is on disk.
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    let written = File::create(&tmp)
-        .and_then(|mut file| {
-            file.write_all(bytes)?;
-            file.sync_all()
-        })
-        .and_then(|()| replace_file(&tmp, path));
-    if written.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    written
-}
-
-/// Renames `tmp` over `path`, trying again while another program briefly holds `path`.
-fn replace_file(tmp: &Path, path: &Path) -> io::Result<()> {
-    retry_while_busy(|| fs::rename(tmp, path), |_| path.is_file())
-}
-
-fn retry_while_busy<T>(
-    mut attempt: impl FnMut() -> io::Result<T>,
-    is_busy: impl Fn(&io::Error) -> bool,
-) -> io::Result<T> {
-    for _ in 0..BUSY_RETRIES {
-        match attempt() {
-            Err(e) if is_busy(&e) => thread::sleep(BUSY_RETRY_DELAY),
-            result => return result,
-        }
-    }
-    attempt()
 }
 
 /// Closed sessions must not accumulate on disk. Only call once the new state is saved.
@@ -442,12 +404,8 @@ fn read_state(dir: &Path) -> io::Result<Option<String>> {
     } else {
         STATE_FILE
     };
-    let not_found = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
-    match retry_while_busy(|| fs::read(dir.join(name)), |e| !not_found(e)) {
-        Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
-        Err(e) if not_found(&e) => Ok(None),
-        Err(e) => Err(e),
-    }
+    let bytes = read_if_exists(&dir.join(name))?;
+    Ok(bytes.map(|b| String::from_utf8_lossy(&b).into_owned()))
 }
 
 fn parse_workspace(dir: &Path, content: &str) -> Option<WorkspaceSnapshot> {

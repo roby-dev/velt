@@ -11,6 +11,7 @@ pub mod input;
 pub mod notify;
 pub mod plugins;
 pub mod ports;
+mod safe_file;
 pub mod session;
 #[cfg(windows)]
 pub mod session_end;
