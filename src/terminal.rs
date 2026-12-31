@@ -542,6 +542,7 @@ impl TerminalGrid {
         screen_row: usize,
         col: usize,
         scroll_offset: usize,
+        path_kind: &mut PathKindLookup,
     ) -> Option<DetectedLink> {
         let row = self.visible_row(screen_row, scroll_offset)?;
         let id = row.get(col)?.hyperlink_id;
@@ -557,7 +558,7 @@ impl TerminalGrid {
         while col_end < row.len() && row[col_end].hyperlink_id == id {
             col_end += 1;
         }
-        let target = parse_osc8_target(uri)?;
+        let target = parse_osc8_target(uri, path_kind)?;
         Some(DetectedLink {
             col_start,
             col_end,
@@ -1869,7 +1870,7 @@ pub struct DetectedLink {
     pub target: LinkTarget,
 }
 
-fn parse_osc8_target(uri: &str) -> Option<LinkTarget> {
+fn parse_osc8_target(uri: &str, path_kind: &mut PathKindLookup) -> Option<LinkTarget> {
     if is_safe_browser_url(uri) {
         return Some(LinkTarget::Url(uri.to_string()));
     }
@@ -1905,7 +1906,7 @@ fn parse_osc8_target(uri: &str) -> Option<LinkTarget> {
         None => (normalized, None, None),
     };
     let resolved = PathBuf::from(clean_path);
-    let is_file = resolved.metadata().map(|m| m.is_file()).unwrap_or(true);
+    let is_file = path_kind(&resolved).is_none_or(|kind| kind == PathKind::File);
     Some(LinkTarget::Path {
         resolved,
         is_file,
@@ -1934,8 +1935,33 @@ fn percent_decode_uri(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// What a path found in terminal output points at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathKind {
+    File,
+    Dir,
+}
+
+/// Tells what a path points at, or `None` if it does not exist or is not known yet.
+pub type PathKindLookup<'a> = dyn FnMut(&Path) -> Option<PathKind> + 'a;
+
+/// Asks the disk what `path` points at. Blocks for as long as the disk takes to answer.
+pub fn path_kind_on_disk(path: &Path) -> Option<PathKind> {
+    let metadata = path.metadata().ok()?;
+    Some(if metadata.is_file() {
+        PathKind::File
+    } else {
+        PathKind::Dir
+    })
+}
+
 /// Detects either an HTTP/HTTPS URL or an existing filesystem path under `col`.
-pub fn detect_link_at_col(row: &[Cell], col: usize, cwd: &Path) -> Option<DetectedLink> {
+pub fn detect_link_at_col(
+    row: &[Cell],
+    col: usize,
+    cwd: &Path,
+    path_kind: &mut PathKindLookup,
+) -> Option<DetectedLink> {
     if let Some((start, end)) = link_token_span(row, col) {
         let raw = link_text(&row[start..end]);
         let url = raw.trim_end_matches([',', ';', '.']);
@@ -1949,7 +1975,7 @@ pub fn detect_link_at_col(row: &[Cell], col: usize, cwd: &Path) -> Option<Detect
         }
     }
 
-    detect_path_at_col(row, col, cwd).map(|p| DetectedLink {
+    detect_path_at_col(row, col, cwd, path_kind).map(|p| DetectedLink {
         col_start: p.col_start,
         col_end: p.col_end,
         target: LinkTarget::Path {
@@ -2149,13 +2175,18 @@ pub struct DetectedPath {
 }
 
 /// Detects an existing file or directory path under `col` on a terminal row.
-pub fn detect_path_at_col(row: &[Cell], col: usize, cwd: &Path) -> Option<DetectedPath> {
+pub fn detect_path_at_col(
+    row: &[Cell],
+    col: usize,
+    cwd: &Path,
+    path_kind: &mut PathKindLookup,
+) -> Option<DetectedPath> {
     row.get(col)?;
     if let Some((start, end)) = quoted_path_span(row, col) {
-        return detect_path_in_span(row, col, start, end, cwd);
+        return detect_path_in_span(row, col, start, end, cwd, path_kind);
     }
     let (start, end) = link_token_span(row, col)?;
-    detect_path_in_span(row, col, start, end, cwd)
+    detect_path_in_span(row, col, start, end, cwd, path_kind)
 }
 
 fn quoted_path_span(row: &[Cell], col: usize) -> Option<(usize, usize)> {
@@ -2217,6 +2248,7 @@ fn detect_path_in_span(
     start: usize,
     end: usize,
     cwd: &Path,
+    path_kind: &mut PathKindLookup,
 ) -> Option<DetectedPath> {
     let raw = link_text(&row[start..end]);
     let trimmed = raw.trim_end_matches([',', ';', '.']);
@@ -2233,11 +2265,11 @@ fn detect_path_in_span(
         return None;
     }
     let resolved = resolve_candidate_path(path, cwd)?;
-    let metadata = resolved.metadata().ok()?;
+    let is_file = path_kind(&resolved)? == PathKind::File;
     Some(DetectedPath {
         col_start: start,
         col_end,
-        is_file: metadata.is_file(),
+        is_file,
         resolved,
         line,
         col: parsed_col,
@@ -2532,10 +2564,10 @@ mod tests {
         grid.feed(line.as_bytes());
 
         let row = grid.visible_row(0, 0).unwrap();
-        let detected = detect_path_at_col(row, 8, &dir).expect("should detect dir path");
+        let detected = detect_path_at_col(row, 8, &dir, &mut path_kind_on_disk).expect("should detect dir path");
         assert_eq!(detected.resolved, dir);
         assert!(!detected.is_file);
-        assert!(detect_path_at_col(row, 0, &dir).is_none());
+        assert!(detect_path_at_col(row, 0, &dir, &mut path_kind_on_disk).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2558,7 +2590,7 @@ mod tests {
 
         let row = grid.visible_row(0, 0).unwrap();
         let space = output.find(" (test)").unwrap();
-        let link = detect_link_at_col(row, output[..space].chars().count(), &cwd).unwrap();
+        let link = detect_link_at_col(row, output[..space].chars().count(), &cwd, &mut path_kind_on_disk).unwrap();
         assert_eq!(link.target.directory_to_open(), Some(dir.as_path()));
         assert_eq!(
             link.target,
@@ -2569,10 +2601,10 @@ mod tests {
                 col: None,
             }
         );
-        assert!(detect_link_at_col(row, 0, &cwd).is_none());
+        assert!(detect_link_at_col(row, 0, &cwd, &mut path_kind_on_disk).is_none());
 
         let row = grid.visible_row(1, 0).unwrap();
-        let link = detect_link_at_col(row, diagnostic.len(), &cwd).unwrap();
+        let link = detect_link_at_col(row, diagnostic.len(), &cwd, &mut path_kind_on_disk).unwrap();
         assert_eq!((link.col_start, link.col_end), (1, diagnostic.len() + 1));
         assert_eq!(link.target.directory_to_open(), file.parent());
         assert_eq!(
@@ -2586,7 +2618,7 @@ mod tests {
         );
 
         let row = grid.visible_row(2, 0).unwrap();
-        let link = detect_link_at_col(row, 0, &cwd).unwrap();
+        let link = detect_link_at_col(row, 0, &cwd, &mut path_kind_on_disk).unwrap();
         assert_eq!(
             link.target,
             LinkTarget::Path {
@@ -2606,7 +2638,7 @@ mod tests {
         let mut grid = TerminalGrid::new(100, 4, fg, bg);
         grid.feed(b"Server listening at http://localhost:3000/api, ready!");
         let row = grid.visible_row(0, 0).unwrap();
-        let link = detect_link_at_col(row, 25, Path::new(".")).expect("should detect URL");
+        let link = detect_link_at_col(row, 25, Path::new("."), &mut path_kind_on_disk).expect("should detect URL");
         assert_eq!(
             link.target,
             LinkTarget::Url("http://localhost:3000/api".to_string())
@@ -3153,18 +3185,18 @@ mod tests {
 
         // OSC 8 HTTP hyperlink
         grid.feed(b"see \x1b]8;;https://example.com/docs\x1b\\Docs\x1b]8;;\x1b\\ ok");
-        let link = grid.hyperlink_at(0, 5, 0).unwrap();
+        let link = grid.hyperlink_at(0, 5, 0, &mut path_kind_on_disk).unwrap();
         assert_eq!(link.col_start, 4);
         assert_eq!(link.col_end, 8);
         assert_eq!(
             link.target,
             LinkTarget::Url("https://example.com/docs".to_string())
         );
-        assert!(grid.hyperlink_at(0, 9, 0).is_none());
+        assert!(grid.hyperlink_at(0, 9, 0, &mut path_kind_on_disk).is_none());
 
         // OSC 8 file:// hyperlink with line:col
         grid.feed(b"\r\n\x1b]8;;file:///tmp/demo.rs:42:7\x07demo.rs\x1b]8;;\x07");
-        let fl = grid.hyperlink_at(1, 2, 0).unwrap();
+        let fl = grid.hyperlink_at(1, 2, 0, &mut path_kind_on_disk).unwrap();
         assert_eq!(fl.col_start, 0);
         assert_eq!(fl.col_end, 7);
         assert_eq!(

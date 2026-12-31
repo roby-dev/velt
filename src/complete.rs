@@ -103,10 +103,49 @@ fn executable_command_name(path: &Path) -> Option<String> {
     }
 }
 
+/// A file or folder found in a listed directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirEntryName {
+    pub name: String,
+    pub is_dir: bool,
+}
+
+/// Reads the names in `dir` from disk. An unreadable directory lists as empty.
+pub fn list_dir(dir: &Path) -> Vec<DirEntryName> {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    read_dir
+        .flatten()
+        .map(|entry| DirEntryName {
+            name: entry.file_name().to_string_lossy().to_string(),
+            is_dir: entry.file_type().map(|t| t.is_dir()).unwrap_or(false),
+        })
+        .collect()
+}
+
+/// Returns the directory whose listing [`complete_from_listing`] needs for `input`.
+pub fn completion_dir(input: &str, cwd: &Path) -> PathBuf {
+    let (_, token, _) = split_last_token(input);
+    let (dir_prefix, _) = split_path_token(token.trim_start_matches(['"', '\'']));
+    resolve_search_dir(dir_prefix, cwd)
+}
+
 /// Computes filesystem path and/or `PATH` command completions for the token before the cursor.
 pub fn complete_input(
     input: &str,
     cwd: &Path,
+    cmd_index: &PathCommandIndex,
+    limit: usize,
+) -> Vec<CompletionItem> {
+    let listing = list_dir(&completion_dir(input, cwd));
+    complete_from_listing(input, &listing, cmd_index, limit)
+}
+
+/// Same as [`complete_input`], from a listing of [`completion_dir`] read beforehand.
+pub fn complete_from_listing(
+    input: &str,
+    listing: &[DirEntryName],
     cmd_index: &PathCommandIndex,
     limit: usize,
 ) -> Vec<CompletionItem> {
@@ -125,11 +164,11 @@ pub fn complete_input(
         || token.starts_with('~');
 
     if looks_like_path {
-        complete_path(prefix_before, token, cwd, limit, dirs_only)
+        complete_path(prefix_before, token, listing, limit, dirs_only)
     } else {
         // First word without path separator: include matching folders/files in `cwd`
         // AND matching commands from `PATH`, so typing e.g. `Tak` + Tab finds `TakanaCore\`.
-        let mut results = complete_path(prefix_before, token, cwd, limit, false);
+        let mut results = complete_path(prefix_before, token, listing, limit, false);
         if results.len() < limit {
             let remaining = limit - results.len();
             for cmd in cmd_index.match_prefix(token, remaining) {
@@ -244,26 +283,24 @@ fn split_last_token(input: &str) -> (usize, &str, bool) {
     }
 }
 
+/// Splits a path token into its directory part (with the separator) and the name being typed.
+fn split_path_token(unquoted: &str) -> (&str, &str) {
+    match unquoted.rfind(['/', '\\']) {
+        Some(pos) => (&unquoted[..=pos], &unquoted[pos + 1..]),
+        None => ("", unquoted),
+    }
+}
+
 fn complete_path(
     prefix_before: &str,
     raw_token: &str,
-    cwd: &Path,
+    listing: &[DirEntryName],
     limit: usize,
     dirs_only: bool,
 ) -> Vec<CompletionItem> {
     let quoted = raw_token.starts_with('"') || raw_token.starts_with('\'');
     let unquoted = raw_token.trim_start_matches(['"', '\'']);
-
-    let sep_pos = unquoted.rfind(['/', '\\']);
-    let (dir_prefix, name_prefix) = match sep_pos {
-        Some(pos) => (&unquoted[..=pos], &unquoted[pos + 1..]),
-        None => ("", unquoted),
-    };
-
-    let search_dir = resolve_search_dir(dir_prefix, cwd);
-    let Ok(read_dir) = fs::read_dir(&search_dir) else {
-        return Vec::new();
-    };
+    let (dir_prefix, name_prefix) = split_path_token(unquoted);
 
     let name_lower = name_prefix.to_lowercase();
     let sep_char = if dir_prefix.contains('/') {
@@ -277,8 +314,8 @@ fn complete_path(
     let mut dirs = Vec::new();
     let mut files = Vec::new();
 
-    for entry in read_dir.flatten() {
-        let fname = entry.file_name().to_string_lossy().to_string();
+    for entry in listing {
+        let fname = entry.name.as_str();
         if !name_prefix.is_empty() && !fname.to_lowercase().starts_with(&name_lower) {
             continue;
         }
@@ -287,7 +324,7 @@ fn complete_path(
             continue;
         }
 
-        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        let is_dir = entry.is_dir;
         if dirs_only && !is_dir {
             continue;
         }
@@ -306,7 +343,7 @@ fn complete_path(
             display: if is_dir {
                 format!("{fname}{sep_char}")
             } else {
-                fname
+                fname.to_string()
             },
             replacement: format!("{prefix_before}{formatted_token}"),
             meta: if is_dir { "DIR" } else { "FILE" }.to_string(),
@@ -539,6 +576,20 @@ mod tests {
         assert!(tak_hits[0].display.starts_with("TakanaCore"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn completion_dir_follows_the_folder_being_typed() {
+        let cwd = Path::new("project");
+        assert_eq!(completion_dir("cat ma", cwd), cwd);
+        assert_eq!(completion_dir("gi", cwd), cwd);
+        assert_eq!(completion_dir("cat src/ma", cwd), cwd.join("src/"));
+        assert_eq!(completion_dir("cat \"my docs/a", cwd), cwd.join("my docs/"));
+        #[cfg(windows)]
+        assert_eq!(
+            completion_dir(r"cat \\nas\share\re", cwd),
+            Path::new(r"\\nas\share\")
+        );
     }
 
     #[test]

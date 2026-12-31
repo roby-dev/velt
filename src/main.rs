@@ -3,25 +3,26 @@
 use my_warp::acp::{Agent, Chat, DEFAULT_CONTEXT_LINES};
 use my_warp::clipboard::{copy_text, has_only_image, image_thumbnail, paste_text};
 use my_warp::complete::{
-    complete_input, is_completing_path, longest_common_prefix, strip_verbatim_prefix,
-    CompletionItem, CompletionKind, PathCommandIndex,
+    complete_from_listing, completion_dir, is_completing_path, list_dir, longest_common_prefix,
+    strip_verbatim_prefix, CompletionItem, CompletionKind, DirEntryName, PathCommandIndex,
 };
 use my_warp::config::{
     parse_hex_color, UserConfig, DEFAULT_FONT_SIZE, EDITOR_PRESETS, MAX_FONT_SIZE, MIN_FONT_SIZE,
     PRESET_ACCENTS, THEME_PRESETS,
 };
+use my_warp::disk_cache::{DiskCache, LOOKUP_WAIT};
 use my_warp::git_diff::{load_file_diff, load_git_status, GitDiffResult, GitStatusResult};
 use my_warp::history::HistoryStore;
 use my_warp::input::InputBar;
 use my_warp::notify::send_desktop_notification;
 use my_warp::plugins::{collect_today_usage, AgentUsage};
 use my_warp::ports::{kill_process, list_listening_ports, ListeningPort};
-use my_warp::session::SessionManager;
+use my_warp::session::{Session, SessionManager};
 use my_warp::shell::{default_shell, discover_shells, ShellKind, ShellProfile};
 use my_warp::snippets::SnippetStore;
 use my_warp::terminal::{
-    detect_link_at_col, open_link_with_editor, open_url_in_browser, DetectedLink, LinkTarget,
-    TerminalGrid,
+    detect_link_at_col, open_link_with_editor, open_url_in_browser, path_kind_on_disk,
+    DetectedLink, LinkTarget, PathKind, TerminalGrid,
 };
 use my_warp::theme::{Theme, UserIdentity};
 use my_warp::ui::{
@@ -53,6 +54,12 @@ use winit::window::{CursorIcon, Icon, Window, WindowId};
 
 const MAX_VISIBLE_SUGGESTIONS: usize = 8;
 
+/// How long `Tab` waits for a folder that is still being read before giving up.
+const TAB_LOOKUP_WAIT: Duration = Duration::from_millis(150);
+
+const CACHED_LISTINGS: usize = 4;
+const CACHED_PATH_KINDS: usize = 64;
+
 /// Starts an ACP agent in `cwd` and wakes the event loop when it has news.
 fn acp_launcher(
     proxy: EventLoopProxy<()>,
@@ -81,6 +88,10 @@ struct App {
     history: HistoryStore,
     snippets: SnippetStore,
     cmd_index: PathCommandIndex,
+    /// Folder contents for completions, read off the UI thread.
+    listings: DiskCache<Vec<DirEntryName>>,
+    /// What the paths under the mouse point at, read off the UI thread.
+    path_kinds: DiskCache<Option<PathKind>>,
     agent_usage: AgentUsage,
     usage_rx: Option<Receiver<AgentUsage>>,
     ports_rx: Option<Receiver<Vec<ListeningPort>>>,
@@ -177,9 +188,11 @@ impl App {
         let (cols, rows) = layout.terminal_grid_size(font.cell_w, font.cell_h);
 
         let wake_proxy = proxy.clone();
-        let wakeup = Arc::new(move || {
+        let wakeup: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             let _ = wake_proxy.send_event(());
         });
+        let listings = DiskCache::new(CACHED_LISTINGS, list_dir, wakeup.clone());
+        let path_kinds = DiskCache::new(CACHED_PATH_KINDS, path_kind_on_disk, wakeup.clone());
 
         let mut sessions =
             SessionManager::new(cols, rows, theme.fg_primary, theme.bg_terminal, Some(wakeup));
@@ -217,6 +230,8 @@ impl App {
             history,
             snippets,
             cmd_index,
+            listings,
+            path_kinds,
             agent_usage: AgentUsage::default(),
             usage_rx: None,
             ports_rx: None,
@@ -620,6 +635,23 @@ impl App {
             let snap = self.sessions.to_snapshot();
             let _ = save_workspace(&dir, &snap);
         }
+    }
+
+    /// Collects finished disk lookups and shows what they change on screen.
+    fn poll_disk_lookups(&mut self) -> bool {
+        let mut arrived = false;
+        self.keep_selected_suggestion(|app| arrived = app.listings.poll());
+        if self.path_kinds.poll() {
+            self.update_hovered_link(self.ui.hovered);
+            arrived = true;
+        }
+        arrived
+    }
+
+    /// Something may have changed files on disk: look them up again when next needed.
+    fn invalidate_disk_lookups(&mut self) {
+        self.listings.invalidate();
+        self.path_kinds.invalidate();
     }
 
     fn is_acp_open(&self) -> bool {
@@ -1443,7 +1475,7 @@ impl App {
         )
     }
 
-    fn terminal_link_at_cursor(&self) -> Option<(usize, (usize, usize), DetectedLink)> {
+    fn terminal_link_at_cursor(&mut self) -> Option<(usize, (usize, usize), DetectedLink)> {
         let (row, col) = Layout::pixel_to_cell_in(
             self.active_pane_rect(),
             self.cursor_pos.0,
@@ -1452,12 +1484,17 @@ impl App {
             self.font.cell_h,
         )?;
         let sess = self.sessions.active()?;
+        let path_kinds = &mut self.path_kinds;
+        let mut path_kind = |path: &std::path::Path| {
+            path_kinds.refresh(path, LOOKUP_WAIT);
+            path_kinds.get(path).copied().flatten()
+        };
         let link = sess
             .grid
-            .hyperlink_at(row, col, sess.scroll_offset)
+            .hyperlink_at(row, col, sess.scroll_offset, &mut path_kind)
             .or_else(|| {
                 let cells = sess.grid.visible_row(row, sess.scroll_offset)?;
-                detect_link_at_col(cells, col, &sess.cwd)
+                detect_link_at_col(cells, col, &sess.cwd, &mut path_kind)
             })?;
         let abs_line = sess.grid.screen_row_to_abs_line(row, sess.scroll_offset);
         Some((row, (abs_line, col), link))
@@ -1603,27 +1640,62 @@ impl App {
         self.apply_config_live(false);
     }
 
-    fn current_suggestions(&self) -> (Vec<CompletionItem>, Option<String>) {
-        let Some(sess) = self.sessions.active() else {
-            return (Vec::new(), None);
-        };
-        if sess.effective_passthrough()
+    /// The session whose input is being completed, if suggestions apply right now.
+    fn completing_session(&self) -> Option<&Session> {
+        let sess = self.sessions.active()?;
+        let hidden = sess.effective_passthrough()
             || self.ui.settings.open
             || self.ui.search.open
             || self.ui.palette.open
             || self.ui.history_modal.open
-            || self.ui.ports.open
-        {
-            return (Vec::new(), None);
+            || self.ui.ports.open;
+        (!hidden && !sess.input.text().is_empty()).then_some(sess)
+    }
+
+    /// The folder whose contents the suggestions need, if any.
+    fn suggestion_dir(&self) -> Option<std::path::PathBuf> {
+        let sess = self.completing_session()?;
+        Some(completion_dir(sess.input.text(), &sess.cwd))
+    }
+
+    /// Runs `update`, which may change the suggestions, and keeps the one the user moved to
+    /// selected. Without this, `Enter` could run a different command than the highlighted one.
+    fn keep_selected_suggestion(&mut self, update: impl FnOnce(&mut Self)) {
+        if !self.ui.suggestion_navigated {
+            update(self);
+            return;
         }
+        let selected = self
+            .current_suggestions()
+            .0
+            .into_iter()
+            .nth(self.ui.suggestion_selected);
+        update(self);
+        match reselect_suggestion(selected.as_ref(), &self.current_suggestions().0) {
+            Some(idx) => self.ui.suggestion_selected = idx,
+            None => {
+                self.ui.suggestion_selected = 0;
+                self.ui.suggestion_navigated = false;
+            }
+        }
+    }
+
+    /// Builds the suggestions from what is already in memory. Never touches the disk, so it is
+    /// safe on every mouse move.
+    fn current_suggestions(&self) -> (Vec<CompletionItem>, Option<String>) {
+        let Some(sess) = self.completing_session() else {
+            return (Vec::new(), None);
+        };
         let text = sess.input.text();
-        if text.is_empty() {
-            return (Vec::new(), None);
-        }
 
         let path_mode = is_completing_path(text);
         let dir_only_mode = my_warp::complete::is_dir_only_command(text);
-        let fs_or_cmd = complete_input(text, &sess.cwd, &self.cmd_index, MAX_VISIBLE_SUGGESTIONS);
+        let listing = self
+            .listings
+            .get(&completion_dir(text, &sess.cwd))
+            .map_or(&[][..], Vec::as_slice);
+        let fs_or_cmd =
+            complete_from_listing(text, listing, &self.cmd_index, MAX_VISIBLE_SUGGESTIONS);
         let hist_items: Vec<CompletionItem> = if dir_only_mode {
             Vec::new()
         } else {
@@ -3256,6 +3328,11 @@ impl App {
             }
         }
 
+        if event.logical_key == Key::Named(NamedKey::Tab) && !self.folder_ready_for_tab() {
+            self.ui.toast = Some("Still reading that folder...".to_string());
+            self.request_redraw();
+            return;
+        }
         let (suggestions, ghost_suffix) = self.current_suggestions();
 
         let Some(sess) = self.sessions.active_mut() else {
@@ -3523,6 +3600,24 @@ impl App {
         self.request_redraw();
     }
 
+    /// Gives a folder still being read a moment to arrive. Returns `false` if a path is being
+    /// completed and its folder is unknown, because `Tab` would insert something unrelated.
+    fn folder_ready_for_tab(&mut self) -> bool {
+        let Some(dir) = self.suggestion_dir() else {
+            return true;
+        };
+        self.keep_selected_suggestion(|app| {
+            app.listings.refresh(&dir, TAB_LOOKUP_WAIT);
+            if app.listings.get(&dir).is_none() {
+                app.listings.wait_for(&dir, TAB_LOOKUP_WAIT);
+            }
+        });
+        let completing_path = self
+            .completing_session()
+            .is_some_and(|s| is_completing_path(s.input.text()));
+        !completing_path || self.listings.get(&dir).is_some()
+    }
+
     /// Switches to the session whose desktop notification was clicked to focus Velt.
     fn show_clicked_notification_session(&mut self) {
         let handoff = my_warp::notify::take_activation_handoff(&std::env::temp_dir(), std::process::id());
@@ -3554,6 +3649,7 @@ impl App {
         self.poll_ports();
         self.poll_diff();
         self.poll_updates();
+        self.poll_disk_lookups();
         let in_sync = self
             .sessions
             .active()
@@ -3565,6 +3661,9 @@ impl App {
             }
         } else {
             self.sync_output_since = None;
+        }
+        if let Some(dir) = self.suggestion_dir() {
+            self.keep_selected_suggestion(|app| app.listings.refresh(&dir, LOOKUP_WAIT));
         }
         let (suggestions, ghost_suffix) = self.current_suggestions();
         if !suggestions.is_empty() && self.ui.suggestion_selected >= suggestions.len() {
@@ -3672,7 +3771,9 @@ impl ApplicationHandler<()> for App {
         let ports_changed = self.poll_ports();
         let diff_changed = self.poll_diff();
         let updates_changed = self.poll_updates();
+        let lookups_changed = self.poll_disk_lookups();
         if self.sessions.take_command_finished() {
+            self.invalidate_disk_lookups();
             self.refresh_diff_status_async();
         } else if sess_changed {
             self.sync_diff_cwd();
@@ -3683,6 +3784,7 @@ impl ApplicationHandler<()> for App {
             || ports_changed
             || diff_changed
             || updates_changed
+            || lookups_changed
         {
             if sess_changed && self.ui.search.open {
                 self.refresh_search();
@@ -3697,6 +3799,7 @@ impl ApplicationHandler<()> for App {
                 || ports_changed
                 || diff_changed
                 || updates_changed
+                || lookups_changed
             {
                 self.request_redraw();
             }
@@ -3714,6 +3817,7 @@ impl ApplicationHandler<()> for App {
                 self.window_focused = focused;
                 if focused {
                     // Files may have changed in an editor while Velt was in the background
+                    self.invalidate_disk_lookups();
                     self.refresh_diff_status_async();
                     self.show_clicked_notification_session();
                 }
@@ -3972,6 +4076,17 @@ impl ApplicationHandler<()> for App {
             _ => {}
         }
     }
+}
+
+/// Finds the suggestion the user had selected in an updated list.
+fn reselect_suggestion(
+    selected: Option<&CompletionItem>,
+    updated: &[CompletionItem],
+) -> Option<usize> {
+    let selected = selected?;
+    updated
+        .iter()
+        .position(|s| s.replacement == selected.replacement)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4403,6 +4518,29 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_suggestion_survives_a_folder_that_arrives_late() {
+        let item = |replacement: &str, kind| CompletionItem {
+            display: replacement.into(),
+            replacement: replacement.into(),
+            meta: String::new(),
+            kind,
+        };
+        let before = [
+            item("cat notes.md", CompletionKind::History),
+            item("cat old.log", CompletionKind::History),
+        ];
+        let after = [
+            item("cat a.txt", CompletionKind::File),
+            item("cat notes.md", CompletionKind::File),
+            item("cat old.log", CompletionKind::History),
+        ];
+        assert_eq!(reselect_suggestion(before.get(1), &after), Some(2));
+        assert_eq!(reselect_suggestion(before.first(), &after), Some(1));
+        assert_eq!(reselect_suggestion(before.first(), &after[..1]), None);
+        assert_eq!(reselect_suggestion(None, &after), None);
+    }
 
     #[test]
     fn allows_plain_and_shift_text_input() {
