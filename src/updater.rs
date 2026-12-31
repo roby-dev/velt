@@ -204,7 +204,8 @@ pub fn parse_github_release_json(json: &str, asset_name: &str) -> Option<Release
 }
 
 fn hidden_command(program: &str) -> Command {
-    let cmd = Command::new(program);
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+    let mut cmd = Command::new(program);
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
