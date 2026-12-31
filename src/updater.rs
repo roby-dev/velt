@@ -621,8 +621,9 @@ pub fn download_and_install_update(info: &ReleaseInfo) -> Result<(String, PathBu
 }
 
 /// Spawns the newly updated executable so the user seamlessly restarts into the new version.
-pub fn relaunch_exe(exe: &Path) -> Result<(), String> {
+pub fn relaunch_exe(exe: &Path, args: &[String]) -> Result<(), String> {
     Command::new(exe)
+        .args(args)
         .spawn()
         .map(|_| ())
         .map_err(|e| format!("failed to relaunch: {e}"))

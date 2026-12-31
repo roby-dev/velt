@@ -12,6 +12,8 @@ pub mod notify;
 pub mod plugins;
 pub mod ports;
 pub mod session;
+#[cfg(windows)]
+pub mod session_end;
 pub mod shell;
 pub mod snippets;
 pub mod terminal;

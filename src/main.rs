@@ -35,7 +35,7 @@ use my_warp::updater::{
     check_latest_release, cleanup_old_binary, download_and_install_update, relaunch_exe,
     ReleaseInfo, UpdateStatus, CURRENT_VERSION, RELEASES_PAGE_URL,
 };
-use my_warp::workspace::{default_workspace_dir, load_workspace, save_workspace};
+use my_warp::workspace::{default_workspace_dir, requested_slot, WorkspaceStore};
 use softbuffer::{Context, Surface};
 use std::num::NonZeroU32;
 use std::rc::Rc;
@@ -50,6 +50,8 @@ use winit::event::{
 };
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
+#[cfg(windows)]
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{CursorIcon, Icon, Window, WindowId};
 
 const MAX_VISIBLE_SUGGESTIONS: usize = 8;
@@ -92,6 +94,9 @@ struct App {
     listings: DiskCache<Vec<DirEntryName>>,
     /// What the paths under the mouse point at, read off the UI thread.
     path_kinds: DiskCache<Option<PathKind>>,
+    workspace: Option<WorkspaceStore>,
+    /// A failed save was already reported, so its retries stay quiet until one works.
+    save_error_shown: bool,
     agent_usage: AgentUsage,
     usage_rx: Option<Receiver<AgentUsage>>,
     ports_rx: Option<Receiver<Vec<ListeningPort>>>,
@@ -168,7 +173,7 @@ impl WheelScrollAccumulator {
 }
 
 impl App {
-    fn new(proxy: EventLoopProxy<()>) -> Result<Self, String> {
+    fn new(proxy: EventLoopProxy<()>, workspace_slot: Option<usize>) -> Result<Self, String> {
         cleanup_old_binary();
         let config = UserConfig::load_default();
         let available_fonts = discover_system_mono_fonts();
@@ -193,13 +198,16 @@ impl App {
         });
         let listings = DiskCache::new(CACHED_LISTINGS, list_dir, wakeup.clone());
         let path_kinds = DiskCache::new(CACHED_PATH_KINDS, path_kind_on_disk, wakeup.clone());
+        let mut workspace = default_workspace_dir()
+            .map(|dir| WorkspaceStore::open(dir, workspace_slot, wakeup.clone()));
 
         let mut sessions =
             SessionManager::new(cols, rows, theme.fg_primary, theme.bg_terminal, Some(wakeup));
 
         let recent_history = history.recent_commands(200);
-        let restored = default_workspace_dir()
-            .and_then(|dir| load_workspace(&dir))
+        let restored = workspace
+            .as_mut()
+            .and_then(WorkspaceStore::take_restored)
             .map(|snap| sessions.restore_snapshot(&snap, &shells, &recent_history))
             .unwrap_or(0);
 
@@ -212,7 +220,12 @@ impl App {
             }
         }
 
-        let ui = UiState::new(&config, user.accent);
+        let mut ui = UiState::new(&config, user.accent);
+        if let Some(e) = workspace.as_mut().and_then(WorkspaceStore::take_unreadable) {
+            ui.toast = Some(format!(
+                "Could not read your saved sessions: {e}. They are kept for the next launch."
+            ));
+        }
 
         let mut app = Self {
             proxy,
@@ -232,6 +245,8 @@ impl App {
             cmd_index,
             listings,
             path_kinds,
+            workspace,
+            save_error_shown: false,
             agent_usage: AgentUsage::default(),
             usage_rx: None,
             ports_rx: None,
@@ -431,10 +446,15 @@ impl App {
                 self.install_update_async(info);
             }
             UpdateStatus::ReadyToRestart { version, exe_path } => {
-                if let Some(dir) = default_workspace_dir() {
-                    let _ = save_workspace(&dir, &self.sessions.to_snapshot());
+                if let Err(e) = self.save_workspace_now() {
+                    self.ui.toast = Some(format!("Restart cancelled, sessions not saved: {e}"));
+                    return;
                 }
-                if relaunch_exe(&exe_path).is_ok() {
+                let relaunched = match self.workspace.as_mut() {
+                    Some(store) => store.hand_over(|args| relaunch_exe(&exe_path, args)),
+                    None => relaunch_exe(&exe_path, &[]),
+                };
+                if relaunched.is_ok() {
                     self.sessions.close_all();
                     std::process::exit(0);
                 } else {
@@ -630,10 +650,66 @@ impl App {
         self.sessions.resize_all(cols, rows);
     }
 
-    fn save_workspace_state(&self) {
-        if let Some(dir) = default_workspace_dir() {
-            let snap = self.sessions.to_snapshot();
-            let _ = save_workspace(&dir, &snap);
+    /// Saves the workspace in the background, right after the current event.
+    fn save_workspace_state(&mut self) {
+        if let Some(store) = self.workspace.as_mut() {
+            store.save_soon(Instant::now());
+        }
+    }
+
+    /// Notes new session output, which the next autosave will write.
+    fn mark_workspace_changed(&mut self) {
+        if let Some(store) = self.workspace.as_mut() {
+            store.changed(Instant::now());
+        }
+    }
+
+    fn save_workspace_now(&mut self) -> std::io::Result<()> {
+        self.sessions.poll_all();
+        let snapshot = self.sessions.to_snapshot();
+        match self.workspace.as_mut() {
+            Some(store) => store.save_now(&snapshot),
+            None => Ok(()),
+        }
+    }
+
+    /// Closes Velt once its sessions are saved. If they cannot be, the first attempt keeps the
+    /// window open to say so.
+    fn close_window(&mut self, event_loop: &ActiveEventLoop) {
+        self.sessions.poll_all();
+        let snapshot = self.sessions.to_snapshot();
+        let saved = match self.workspace.as_mut() {
+            Some(store) => store.save_before_close(&snapshot),
+            None => Ok(()),
+        };
+        match saved {
+            Ok(()) => event_loop.exit(),
+            Err(e) => {
+                self.ui.toast = Some(format!(
+                    "Sessions not saved: {e}. Close again to quit anyway."
+                ));
+                self.request_redraw();
+            }
+        }
+    }
+
+    /// Reports a background save that failed, once until one works again.
+    fn poll_workspace_save(&mut self) -> bool {
+        let Some(result) = self.workspace.as_mut().and_then(|s| s.poll(Instant::now())) else {
+            return false;
+        };
+        match result {
+            Ok(()) => {
+                self.save_error_shown = false;
+                false
+            }
+            Err(e) => {
+                if std::mem::replace(&mut self.save_error_shown, true) {
+                    return false;
+                }
+                self.ui.toast = Some(format!("Could not save your sessions: {e}"));
+                true
+            }
         }
     }
 
@@ -2127,6 +2203,7 @@ impl App {
                 self.ui.suggestion_selected = 0;
                 self.ui.clear_selection();
                 self.sessions.close(idx);
+                self.save_workspace_state();
                 self.recompute_layout();
                 if self.ui.search.open {
                     self.refresh_search();
@@ -3253,6 +3330,7 @@ impl App {
                 }
                 Key::Character(s) if allow_unshifted_shortcut && s.eq_ignore_ascii_case("w") => {
                     self.sessions.close_active();
+                    self.save_workspace_state();
                     self.recompute_layout();
                     self.ui.suggestion_selected = 0;
                     self.ui.clear_selection();
@@ -3639,7 +3717,9 @@ impl App {
     }
 
     fn redraw(&mut self) {
-        self.sessions.poll_all();
+        if self.sessions.poll_all() {
+            self.mark_workspace_changed();
+        }
         self.dispatch_pending_notifications();
         let (_, acp_more) = self.poll_acp_sessions();
         if acp_more {
@@ -3713,10 +3793,21 @@ impl ApplicationHandler<()> for App {
         if changed || pulse != std::mem::replace(&mut self.agent_pulse, pulse) {
             self.request_redraw();
         }
-        event_loop.set_control_flow(match self.sessions.agent_tick_interval() {
-            Some(interval) => ControlFlow::WaitUntil(now + interval),
+        let agent_tick = self.sessions.agent_tick_interval().map(|i| now + i);
+        let save_due = self.workspace.as_mut().and_then(|store| {
+            store.tick(now, || self.sessions.to_snapshot());
+            store.next_due()
+        });
+        event_loop.set_control_flow(match agent_tick.into_iter().chain(save_due).min() {
+            Some(at) => ControlFlow::WaitUntil(at),
             None => ControlFlow::Wait,
         });
+    }
+
+    /// Runs on every orderly exit, including `Cmd+Q` on macOS, which never asks the window to
+    /// close.
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        let _ = self.save_workspace_now();
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
@@ -3736,6 +3827,10 @@ impl ApplicationHandler<()> for App {
                 .create_window(attrs)
                 .expect("failed to create window"),
         );
+        #[cfg(windows)]
+        if let Ok(RawWindowHandle::Win32(handle)) = window.window_handle().map(|h| h.as_raw()) {
+            my_warp::session_end::close_on_session_end(handle.hwnd.get());
+        }
         let context = Context::new(window.clone()).expect("failed to create softbuffer context");
         let mut surface =
             Surface::new(&context, window.clone()).expect("failed to create softbuffer surface");
@@ -3772,6 +3867,10 @@ impl ApplicationHandler<()> for App {
         let diff_changed = self.poll_diff();
         let updates_changed = self.poll_updates();
         let lookups_changed = self.poll_disk_lookups();
+        let save_failed = self.poll_workspace_save();
+        if sess_changed {
+            self.mark_workspace_changed();
+        }
         if self.sessions.take_command_finished() {
             self.invalidate_disk_lookups();
             self.refresh_diff_status_async();
@@ -3785,6 +3884,7 @@ impl ApplicationHandler<()> for App {
             || diff_changed
             || updates_changed
             || lookups_changed
+            || save_failed
         {
             if sess_changed && self.ui.search.open {
                 self.refresh_search();
@@ -3800,6 +3900,7 @@ impl ApplicationHandler<()> for App {
                 || diff_changed
                 || updates_changed
                 || lookups_changed
+                || save_failed
             {
                 self.request_redraw();
             }
@@ -3808,11 +3909,7 @@ impl ApplicationHandler<()> for App {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => {
-                self.sessions.poll_all();
-                self.save_workspace_state();
-                event_loop.exit();
-            }
+            WindowEvent::CloseRequested => self.close_window(event_loop),
             WindowEvent::Focused(focused) => {
                 self.window_focused = focused;
                 if focused {
@@ -4511,7 +4608,8 @@ fn main() {
     event_loop.set_control_flow(ControlFlow::Wait);
 
     let proxy = event_loop.create_proxy();
-    let mut app = App::new(proxy).expect("failed to initialize my-warp");
+    let workspace_slot = requested_slot(&std::env::args().collect::<Vec<_>>());
+    let mut app = App::new(proxy, workspace_slot).expect("failed to initialize my-warp");
     event_loop.run_app(&mut app).expect("event loop error");
 }
 
