@@ -1,6 +1,8 @@
+use crate::safe_file::{read_if_exists, replace_user_text};
 use crate::theme::Rgb;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::io;
+use std::path::PathBuf;
 
 pub const DEFAULT_FONT_SIZE: f32 = 15.0;
 pub const MIN_FONT_SIZE: f32 = 11.0;
@@ -121,6 +123,10 @@ pub struct UserConfig {
     pub plugin_agy: bool,
     pub plugin_claude: bool,
     pub plugin_codex: bool,
+    /// Each setting as last loaded or saved here. The ones that differ were changed in this
+    /// window; a missing one is always written.
+    known: HashMap<&'static str, String>,
+    unreadable: Option<String>,
 }
 
 impl Default for UserConfig {
@@ -137,6 +143,8 @@ impl Default for UserConfig {
             plugin_agy: false,
             plugin_claude: false,
             plugin_codex: false,
+            known: HashMap::new(),
+            unreadable: None,
         }
     }
 }
@@ -149,75 +157,107 @@ impl UserConfig {
         }
     }
 
+    /// Loads `path`. If it exists but cannot be read the defaults apply, and
+    /// [`Self::take_unreadable`] tells why.
     pub fn load_from_path(path: PathBuf) -> Self {
-        let mut cfg = Self {
-            path: Some(path.clone()),
-            ..Self::default()
-        };
-        let Ok(contents) = fs::read_to_string(&path) else {
-            return cfg;
-        };
-        for raw_line in contents.lines() {
+        let mut cfg = Self::default();
+        match read_if_exists(&path) {
+            Ok(bytes) => cfg.parse(&bytes.unwrap_or_default()),
+            Err(e) => cfg.unreadable = Some(e.to_string()),
+        }
+        cfg.path = Some(path);
+        cfg.known = cfg.entries().into_iter().collect();
+        cfg
+    }
+
+    /// Why the saved settings could not be read at launch, once.
+    pub fn take_unreadable(&mut self) -> Option<String> {
+        self.unreadable.take()
+    }
+
+    fn parse(&mut self, bytes: &[u8]) {
+        for raw_line in String::from_utf8_lossy(bytes).lines() {
             let line = raw_line.trim();
-            if line.is_empty() || line.starts_with('#') {
+            let damaged = line.contains(char::REPLACEMENT_CHARACTER);
+            if line.is_empty() || line.starts_with('#') || damaged {
                 continue;
             }
-            let Some((k, v)) = line.split_once('=') else {
-                continue;
-            };
-            let key = k.trim();
-            let val = v.trim();
-            match key {
-                "accent" => {
-                    if val.is_empty() || val.eq_ignore_ascii_case("auto") {
-                        cfg.accent = None;
-                    } else if let Some(c) = parse_hex_color(val) {
-                        cfg.accent = Some(c);
-                    }
-                }
-                "bg_terminal" => {
-                    if let Some(c) = parse_hex_color(val) {
-                        cfg.bg_terminal = c;
-                    }
-                }
-                "syntax_command" => {
-                    if let Some(c) = parse_hex_color(val) {
-                        cfg.syntax_command = c;
-                    }
-                }
-                "syntax_flag" => {
-                    if let Some(c) = parse_hex_color(val) {
-                        cfg.syntax_flag = c;
-                    }
-                }
-                "font_name" => {
-                    if val.is_empty() || val.eq_ignore_ascii_case("auto") {
-                        cfg.font_name = None;
-                    } else {
-                        cfg.font_name = Some(val.to_string());
-                    }
-                }
-                "font_size" => {
-                    if let Ok(sz) = val.parse::<f32>() {
-                        if sz.is_finite() {
-                            cfg.font_size = sz.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
-                        }
-                    }
-                }
-                "editor" => {
-                    if val.is_empty() || val.eq_ignore_ascii_case("auto") {
-                        cfg.editor = None;
-                    } else {
-                        cfg.editor = Some(val.to_string());
-                    }
-                }
-                "plugin_agy" => cfg.plugin_agy = val.eq_ignore_ascii_case("true"),
-                "plugin_claude" => cfg.plugin_claude = val.eq_ignore_ascii_case("true"),
-                "plugin_codex" => cfg.plugin_codex = val.eq_ignore_ascii_case("true"),
-                _ => {}
+            if let Some((key, value)) = line.split_once('=') {
+                self.set(key.trim(), value.trim());
             }
         }
-        cfg
+    }
+
+    fn set(&mut self, key: &str, val: &str) {
+        match key {
+            "accent" => {
+                if val.is_empty() || val.eq_ignore_ascii_case("auto") {
+                    self.accent = None;
+                } else if let Some(c) = parse_hex_color(val) {
+                    self.accent = Some(c);
+                }
+            }
+            "bg_terminal" => {
+                if let Some(c) = parse_hex_color(val) {
+                    self.bg_terminal = c;
+                }
+            }
+            "syntax_command" => {
+                if let Some(c) = parse_hex_color(val) {
+                    self.syntax_command = c;
+                }
+            }
+            "syntax_flag" => {
+                if let Some(c) = parse_hex_color(val) {
+                    self.syntax_flag = c;
+                }
+            }
+            "font_name" => {
+                if val.is_empty() || val.eq_ignore_ascii_case("auto") {
+                    self.font_name = None;
+                } else {
+                    self.font_name = Some(val.to_string());
+                }
+            }
+            "font_size" => {
+                if let Ok(sz) = val.parse::<f32>() {
+                    if sz.is_finite() {
+                        self.font_size = sz.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+                    }
+                }
+            }
+            "editor" => {
+                if val.is_empty() || val.eq_ignore_ascii_case("auto") {
+                    self.editor = None;
+                } else {
+                    self.editor = Some(val.to_string());
+                }
+            }
+            "plugin_agy" => self.plugin_agy = val.eq_ignore_ascii_case("true"),
+            "plugin_claude" => self.plugin_claude = val.eq_ignore_ascii_case("true"),
+            "plugin_codex" => self.plugin_codex = val.eq_ignore_ascii_case("true"),
+            _ => {}
+        }
+    }
+
+    /// Every setting as written to the file, in order.
+    fn entries(&self) -> [(&'static str, String); 10] {
+        let or_auto = |value: Option<String>| value.unwrap_or_else(|| "auto".to_string());
+        [
+            ("accent", or_auto(self.accent.map(format_hex_color))),
+            ("bg_terminal", format_hex_color(self.bg_terminal)),
+            ("syntax_command", format_hex_color(self.syntax_command)),
+            ("syntax_flag", format_hex_color(self.syntax_flag)),
+            ("font_name", or_auto(self.font_name.clone())),
+            (
+                "font_size",
+                format!("{:.1}", self.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE)),
+            ),
+            ("editor", or_auto(self.editor.clone())),
+            ("plugin_agy", self.plugin_agy.to_string()),
+            ("plugin_claude", self.plugin_claude.to_string()),
+            ("plugin_codex", self.plugin_codex.to_string()),
+        ]
     }
 
     pub fn apply_preset(&mut self, preset: &ThemePreset) {
@@ -225,6 +265,10 @@ impl UserConfig {
         self.bg_terminal = preset.bg_terminal;
         self.syntax_command = preset.syntax_command;
         self.syntax_flag = preset.syntax_flag;
+        // The whole theme was chosen, even the colors this window already had
+        for key in ["accent", "bg_terminal", "syntax_command", "syntax_flag"] {
+            self.known.remove(key);
+        }
     }
 
     pub fn reset_to_defaults(&mut self) {
@@ -235,38 +279,33 @@ impl UserConfig {
         };
     }
 
-    pub fn save(&self) -> std::io::Result<()> {
-        let Some(ref path) = self.path else {
+    /// Saves the settings changed in this window and keeps the rest as they are on disk, where
+    /// another window may have changed them. Nothing is written if the file cannot be read.
+    pub fn save(&mut self) -> io::Result<()> {
+        let Some(path) = &self.path else {
             return Ok(());
         };
-        save_to_path(self, path)
+        let on_disk = read_if_exists(path)?;
+        let current = self.entries();
+        let mut merged = current.clone();
+        if let Some(bytes) = &on_disk {
+            // A setting the file lacks, or that is not valid there, keeps the value in use
+            let mut saved = self.clone();
+            saved.parse(bytes);
+            for ((key, value), (_, saved_value)) in merged.iter_mut().zip(saved.entries()) {
+                if self.known.get(key) == Some(value) {
+                    *value = saved_value;
+                }
+            }
+        }
+        let mut text = String::from("# Velt user preferences\n");
+        for (key, value) in &merged {
+            text.push_str(&format!("{key}={value}\n"));
+        }
+        replace_user_text(path, on_disk.as_deref(), &text)?;
+        self.known = current.into_iter().collect();
+        Ok(())
     }
-}
-
-fn save_to_path(cfg: &UserConfig, path: &Path) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let accent_str = cfg
-        .accent
-        .map(format_hex_color)
-        .unwrap_or_else(|| "auto".to_string());
-    let font_str = cfg.font_name.as_deref().unwrap_or("auto");
-    let editor_str = cfg.editor.as_deref().unwrap_or("auto");
-    let body = format!(
-        "# Velt user preferences\naccent={}\nbg_terminal={}\nsyntax_command={}\nsyntax_flag={}\nfont_name={}\nfont_size={:.1}\neditor={}\nplugin_agy={}\nplugin_claude={}\nplugin_codex={}\n",
-        accent_str,
-        format_hex_color(cfg.bg_terminal),
-        format_hex_color(cfg.syntax_command),
-        format_hex_color(cfg.syntax_flag),
-        font_str,
-        cfg.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE),
-        editor_str,
-        cfg.plugin_agy,
-        cfg.plugin_claude,
-        cfg.plugin_codex,
-    );
-    fs::write(path, body)
 }
 
 pub fn default_config_path() -> Option<PathBuf> {
@@ -303,6 +342,7 @@ pub fn default_config_path() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn parses_hex_colors_with_and_without_hash() {
@@ -354,5 +394,135 @@ mod tests {
         assert_eq!(cfg.font_size, DEFAULT_FONT_SIZE);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn temp_file(name: &str, content: &[u8]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("velt-config-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.ini");
+        fs::write(&path, content).unwrap();
+        path
+    }
+
+    const ACCENT: Option<Rgb> = Some(Rgb::new(0x11, 0x22, 0x33));
+
+    #[test]
+    fn damaged_line_only_costs_that_setting() {
+        let original = b"accent=#112233\nfont_name=Caf\xe9 Mono\nfont_size=17.0\nplugin_agy=true\n";
+        let path = temp_file("damaged", original);
+        let mut cfg = UserConfig::load_from_path(path.clone());
+        assert_eq!((cfg.accent, cfg.font_size, cfg.plugin_agy), (ACCENT, 17.0, true));
+        assert_eq!(cfg.font_name, None);
+
+        cfg.font_size = 18.0;
+        cfg.save().unwrap();
+        let saved = UserConfig::load_from_path(path.clone());
+        assert_eq!((saved.accent, saved.font_size, saved.plugin_agy), (ACCENT, 18.0, true));
+        assert_eq!(fs::read(path.with_extension("ini.damaged")).unwrap(), original);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn file_locked_at_startup_keeps_its_settings() {
+        let path = temp_file("locked", b"accent=#112233\nplugin_agy=true\n");
+        let held = fs::File::options().read(true).write(true).open(&path).unwrap();
+        held.lock().unwrap();
+        let mut cfg = UserConfig::load_from_path(path.clone());
+        assert!(cfg.take_unreadable().is_some());
+        cfg.font_size = 18.0;
+        assert!(cfg.save().is_err());
+        drop(held);
+        cfg.save().unwrap();
+        let saved = UserConfig::load_from_path(path.clone());
+        assert_eq!((saved.accent, saved.font_size, saved.plugin_agy), (ACCENT, 18.0, true));
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn windows_keep_each_others_changes() {
+        let path = temp_file("windows", b"plugin_agy=true\n");
+        let mut first = UserConfig::load_from_path(path.clone());
+        let mut second = UserConfig::load_from_path(path.clone());
+        first.font_size = 18.0;
+        first.save().unwrap();
+        second.accent = ACCENT;
+        second.save().unwrap();
+        second.editor = Some("zed".to_string());
+        second.save().unwrap();
+        let saved = UserConfig::load_from_path(path.clone());
+        assert_eq!((saved.accent, saved.font_size, saved.plugin_agy), (ACCENT, 18.0, true));
+        assert_eq!(saved.editor.as_deref(), Some("zed"));
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn presets_and_reset_replace_what_another_window_saved() {
+        let path = temp_file("reset", b"");
+        let mut first = UserConfig::load_from_path(path.clone());
+        let mut second = UserConfig::load_from_path(path.clone());
+        let preset = &THEME_PRESETS[1];
+        second.apply_preset(preset);
+        second.save().unwrap();
+        first.accent = ACCENT;
+        first.bg_terminal = Rgb::new(1, 2, 3);
+        first.font_size = 18.0;
+        first.save().unwrap();
+
+        second.apply_preset(preset);
+        second.save().unwrap();
+        let saved = UserConfig::load_from_path(path.clone());
+        assert_eq!((saved.accent, saved.bg_terminal), (Some(preset.accent), preset.bg_terminal));
+        assert_eq!(saved.font_size, 18.0);
+
+        second.reset_to_defaults();
+        second.save().unwrap();
+        let saved = UserConfig::load_from_path(path.clone());
+        assert_eq!((saved.accent, saved.font_size), (None, DEFAULT_FONT_SIZE));
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn failed_save_is_reported_and_can_be_repeated() {
+        let path = temp_file("failed", b"plugin_agy=true\n");
+        let mut cfg = UserConfig::load_from_path(path.clone());
+        cfg.font_size = 18.0;
+        let blocker = path.with_extension("ini.tmp");
+        fs::create_dir(&blocker).unwrap();
+        assert!(cfg.save().is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"plugin_agy=true\n");
+        fs::remove_dir(&blocker).unwrap();
+        cfg.save().unwrap();
+        let saved = UserConfig::load_from_path(path.clone());
+        assert_eq!((saved.font_size, saved.plugin_agy), (18.0, true));
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn settings_missing_on_disk_keep_the_values_in_use() {
+        let full = b"accent=#112233\nfont_size=17.0\nplugin_agy=true\n";
+        let utf16: Vec<u8> = "accent=#445566\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let contents: [&[u8]; 4] = [
+            b"",
+            b"accent=#112233\nfont_si",
+            b"accent=oops\nfont_size=big\nplugin_agy=true\n",
+            &utf16,
+        ];
+        for content in contents {
+            let path = temp_file("missing", full);
+            let mut cfg = UserConfig::load_from_path(path.clone());
+            fs::write(&path, content).unwrap();
+            cfg.editor = Some("zed".to_string());
+            cfg.save().unwrap();
+            let saved = UserConfig::load_from_path(path.clone());
+            assert_eq!(
+                (saved.accent, saved.font_size, saved.plugin_agy),
+                (ACCENT, 17.0, true),
+                "{content:?}"
+            );
+            assert_eq!(saved.editor.as_deref(), Some("zed"));
+            let _ = fs::remove_dir_all(path.parent().unwrap());
+        }
     }
 }

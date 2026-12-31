@@ -48,6 +48,43 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     written
 }
 
+/// Saves a text file the user may also edit. `on_disk` is what it holds now, if it exists: when
+/// that is not valid UTF-8, `text` lost some of it, so the original stays in a `.damaged` copy.
+pub(crate) fn replace_user_text(path: &Path, on_disk: Option<&[u8]>, text: &str) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    // Replacing a file only needs access to its folder, so the file's own flag is checked here
+    if path.metadata().is_ok_and(|m| m.permissions().readonly()) {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "the file is read-only",
+        ));
+    }
+    if let Some(bytes) = on_disk.filter(|b| std::str::from_utf8(b).is_err()) {
+        keep_damaged_copy(path, bytes)?;
+    }
+    write_atomic(path, text.as_bytes())
+}
+
+fn keep_damaged_copy(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let numbered = |suffix: String| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    let mut copy = numbered(".damaged".to_string());
+    let mut next = 2;
+    while let Some(kept) = read_if_exists(&copy)? {
+        if kept == bytes {
+            return Ok(());
+        }
+        copy = numbered(format!(".damaged-{next}"));
+        next += 1;
+    }
+    fs::write(copy, bytes)
+}
+
 fn retry_while_busy<T>(
     mut attempt: impl FnMut() -> io::Result<T>,
     is_busy: impl Fn(&io::Error) -> bool,

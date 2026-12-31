@@ -175,7 +175,7 @@ impl WheelScrollAccumulator {
 impl App {
     fn new(proxy: EventLoopProxy<()>, workspace_slot: Option<usize>) -> Result<Self, String> {
         cleanup_old_binary();
-        let config = UserConfig::load_default();
+        let mut config = UserConfig::load_default();
         let available_fonts = discover_system_mono_fonts();
         let font = FontRenderer::load_with_config(
             config.font_name.as_deref(),
@@ -221,6 +221,11 @@ impl App {
         }
 
         let mut ui = UiState::new(&config, user.accent);
+        if let Some(e) = config.take_unreadable() {
+            ui.toast = Some(format!(
+                "Could not read your settings: {e}. Using the defaults until the next launch."
+            ));
+        }
         if let Some(e) = workspace.as_mut().and_then(WorkspaceStore::take_unreadable) {
             ui.toast = Some(format!(
                 "Could not read your saved sessions: {e}. They are kept for the next launch."
@@ -1663,7 +1668,13 @@ impl App {
                 self.resize_sessions_for_current_layout();
             }
         }
-        let _ = self.config.save();
+        self.save_config();
+    }
+
+    fn save_config(&mut self) {
+        if let Err(e) = self.config.save() {
+            self.ui.toast = Some(format!("Could not save your settings: {e}"));
+        }
     }
 
     fn cycle_font(&mut self, delta: isize) {
@@ -1687,19 +1698,19 @@ impl App {
             self.config.font_size = next;
             self.font.set_term_size(next);
             self.resize_sessions_for_current_layout();
-            let _ = self.config.save();
             self.ui.toast = Some(format!("Font size: {:.0} px", next));
+            self.save_config();
         }
     }
 
     fn reset_font_size(&mut self) {
+        self.ui.toast = Some(format!("Font size: {:.0} px (default)", DEFAULT_FONT_SIZE));
         if (self.config.font_size - DEFAULT_FONT_SIZE).abs() > f32::EPSILON {
             self.config.font_size = DEFAULT_FONT_SIZE;
             self.font.set_term_size(DEFAULT_FONT_SIZE);
             self.resize_sessions_for_current_layout();
-            let _ = self.config.save();
+            self.save_config();
         }
-        self.ui.toast = Some(format!("Font size: {:.0} px (default)", DEFAULT_FONT_SIZE));
     }
 
     fn apply_hex_field_if_valid(&mut self, field: SettingsField) {
@@ -2016,11 +2027,11 @@ impl App {
             HitTarget::SettingsThemePreset(idx) => {
                 if let Some(preset) = THEME_PRESETS.get(idx) {
                     self.config.apply_preset(preset);
+                    self.ui.toast = Some(format!("Applied theme: {}", preset.name));
                     self.apply_config_live(false);
                     self.ui
                         .settings
                         .sync_from_config(&self.config, self.user.accent);
-                    self.ui.toast = Some(format!("Applied theme: {}", preset.name));
                 }
             }
             HitTarget::SplitToggle => {
@@ -2124,22 +2135,22 @@ impl App {
                     .unwrap_or(0);
                 let (label, cmd) = EDITOR_PRESETS[next_idx];
                 self.config.editor = cmd.map(str::to_string);
-                let _ = self.config.save();
                 self.ui.toast = Some(format!("Click-to-open editor: {label}"));
+                self.save_config();
             }
             HitTarget::SettingsPluginAgy => {
                 self.config.plugin_agy = !self.config.plugin_agy;
-                let _ = self.config.save();
+                self.save_config();
                 self.refresh_plugins_async();
             }
             HitTarget::SettingsPluginClaude => {
                 self.config.plugin_claude = !self.config.plugin_claude;
-                let _ = self.config.save();
+                self.save_config();
                 self.refresh_plugins_async();
             }
             HitTarget::SettingsPluginCodex => {
                 self.config.plugin_codex = !self.config.plugin_codex;
-                let _ = self.config.save();
+                self.save_config();
                 self.refresh_plugins_async();
             }
             HitTarget::UsageCardRefresh => {

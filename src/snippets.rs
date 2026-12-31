@@ -1,5 +1,4 @@
-use crate::safe_file::{read_if_exists, write_atomic};
-use std::fs;
+use crate::safe_file::{read_if_exists, replace_user_text};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -37,7 +36,7 @@ impl SnippetStore {
             Ok(Some(bytes)) => parse_snippets(&bytes),
             Ok(None) => {
                 let store = Self::with_defaults(Some(path.clone()));
-                let _ = save_snippets(&path, &store.items);
+                let _ = save_snippets(&path, None, &store.items);
                 return store;
             }
             Err(_) => Vec::new(),
@@ -166,28 +165,11 @@ impl SnippetStore {
         let mut items = self.items.clone();
         change(&mut items)?;
         if let Some(path) = &self.path {
-            if let Some(bytes) = on_disk.filter(|b| std::str::from_utf8(b).is_err()) {
-                keep_damaged_copy(path, &bytes)?;
-            }
-            save_snippets(path, &items)?;
+            save_snippets(path, on_disk.as_deref(), &items)?;
         }
         self.items = items;
         Ok(())
     }
-}
-
-/// Saving drops the characters that are not valid UTF-8, so the original stays next to it.
-fn keep_damaged_copy(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut copy = path.with_extension("tsv.damaged");
-    let mut next = 2;
-    while let Some(kept) = read_if_exists(&copy)? {
-        if kept == bytes {
-            return Ok(());
-        }
-        copy = path.with_extension(format!("tsv.damaged-{next}"));
-        next += 1;
-    }
-    fs::write(copy, bytes)
 }
 
 fn parse_snippets(bytes: &[u8]) -> Vec<Snippet> {
@@ -211,17 +193,7 @@ fn sanitize(s: &str) -> String {
         .collect()
 }
 
-fn save_snippets(path: &Path, items: &[Snippet]) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    // Replacing a file only needs access to its folder, so the file's own flag is checked here
-    if path.metadata().is_ok_and(|m| m.permissions().readonly()) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "the file is read-only",
-        ));
-    }
+fn save_snippets(path: &Path, on_disk: Option<&[u8]>, items: &[Snippet]) -> io::Result<()> {
     let mut out = String::from("# my-warp local snippets (name<TAB>command)\n");
     for s in items {
         out.push_str(&s.name);
@@ -229,7 +201,7 @@ fn save_snippets(path: &Path, items: &[Snippet]) -> io::Result<()> {
         out.push_str(&s.command);
         out.push('\n');
     }
-    write_atomic(path, out.as_bytes())
+    replace_user_text(path, on_disk, &out)
 }
 
 pub fn default_snippets_path() -> Option<PathBuf> {
@@ -267,6 +239,7 @@ pub fn default_snippets_path() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn upserts_filters_persists_and_removes_snippets() {
