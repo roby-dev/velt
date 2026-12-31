@@ -52,7 +52,11 @@ impl HistoryStore {
         };
         if let Ok(file) = fs::File::open(&path) {
             let reader = BufReader::new(file);
-            for line in reader.lines().map_while(Result::ok) {
+            // Read as bytes: a line that is not valid UTF-8 must only cost that line
+            for line in reader.split(b'\n').map_while(Result::ok) {
+                let Ok(line) = String::from_utf8(line) else {
+                    continue;
+                };
                 if let Some((ts, badge, cmd)) = parse_log_line(&line) {
                     store.insert_in_memory(&cmd, &badge, ts);
                 }
@@ -402,5 +406,22 @@ mod tests {
         let fuzzy = store.search_fuzzy("cargo rel", 5);
         assert_eq!(fuzzy.len(), 1);
         assert_eq!(fuzzy[0].command, "cargo build --release");
+    }
+
+    #[test]
+    fn damaged_line_does_not_drop_the_commands_after_it() {
+        let path = std::env::temp_dir().join(format!("velt-history-damaged-{}.log", std::process::id()));
+        fs::write(
+            &path,
+            b"1\tPS7\tcargo build\r\n2\tPS7\tbad \xff\xfe\n3\tPS7\tgit status\n4\tPS7\techo caf\xc3\xa9\n",
+        )
+        .unwrap();
+
+        let store = HistoryStore::load_from_path(path.clone());
+        assert_eq!(
+            store.recent_commands(10),
+            ["cargo build", "git status", "echo caf\u{e9}"]
+        );
+        let _ = fs::remove_file(&path);
     }
 }
